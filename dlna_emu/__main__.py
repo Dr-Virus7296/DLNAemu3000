@@ -67,11 +67,29 @@ def main() -> None:
     cfg = load_config(args.config)
 
     level = str(cfg.get("log_level") or "info").upper()
+    # UTF-8 в консоли: иначе кириллица из логов (пути, названия) может кракозябриться
+    # в окружениях с не-UTF-8 locale. reconfigure доступен на Python 3.7+.
+    import sys
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     logging.basicConfig(
         level=getattr(logging, level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
+        encoding="utf-8",  # для FileHandler, если basicConfig его создаст; StreamHandler — ниже
     )
+    # На части систем basicConfig не ставит encoding на уже открытый stderr —
+    # явно поправим handler'ы.
+    for _h in logging.root.handlers:
+        try:
+            if getattr(_h, "stream", None) is not None and hasattr(_h.stream, "reconfigure"):
+                _h.stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     # Подключаем буфер логов для веб-панели /logs
     from . import webui

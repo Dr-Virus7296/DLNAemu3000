@@ -760,6 +760,21 @@ class AknigaClient:
         )
         return self._remember(book)
 
+    def learn(self, bid: str, page_url: str = "", slug: str = "") -> None:
+        """Запомнить соответствие bid → книга (после перезапуска RAM-реестр пуст, а «Текущий плейлист» помнит ссылки)."""
+        bid = str(bid or "")
+        slug = (slug or (page_url or "").rstrip("/").rsplit("/", 1)[-1]).strip().strip("/")
+        if not bid or not slug:
+            return
+        with self._lock:
+            self._by_bid.setdefault(bid, slug)
+
+    def refresh_book(self, bid: str) -> Optional[AkBook]:
+        """Принудительно перечитать книгу (ссылка на mp3 с токеном протухла)."""
+        with self._lock:
+            slug = self._by_bid.get(str(bid))
+        return self.get_book(slug, force=True) if slug else None
+
     def book_by_bid(self, bid: str) -> Optional[AkBook]:
         with self._lock:
             slug = self._by_bid.get(str(bid))
@@ -787,6 +802,12 @@ class AknigaClient:
             headers["Range"] = range_header
         try:
             r = self._http.get(book.mp3, headers=headers, stream=True, timeout=30)
+            if r.status_code in (401, 403, 404, 410):          # ссылка протухла — получить новую, как у drivemusic
+                r.close()
+                fresh = self.refresh_book(bid)
+                if fresh and fresh.mp3:
+                    log.info("akniga mp3 %s: ссылка обновлена", bid)
+                    r = self._http.get(fresh.mp3, headers=headers, stream=True, timeout=30)
             if r.status_code not in (200, 206):
                 log.warning("akniga mp3 %s -> %s", bid, r.status_code)
                 r.close()

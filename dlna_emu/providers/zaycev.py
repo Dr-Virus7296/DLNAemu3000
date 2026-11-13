@@ -78,6 +78,14 @@ class ZaycevProvider(ServiceProvider):
                     out.append(t._container(
                         f"{ZY_ARTIST_PREFIX}{s['artist_id']}", object_id, f"👤 {s['title']}", 0,
                     ))
+                elif s.get("type") == "track" and s.get("track_id"):
+                    tid = str(s["track_id"])
+                    out.append(t._item(
+                        f"{ZY_TR_PREFIX}{tid}", object_id, s.get("title") or tid,
+                        f"{t.base_url}/stream/zaycev/{tid}",
+                        mime="audio/mpeg", artist=s.get("artist") or "", duration=s.get("duration") or 0,
+                        album=s.get("album") or "",
+                    ))
             return out
 
         if object_id.startswith(ZY_ARTIST_PREFIX):

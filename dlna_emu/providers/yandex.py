@@ -173,6 +173,12 @@ class YandexProvider(ServiceProvider):
                         f"💿 {s['title']}",
                         0,
                     ))
+                elif s.get("type") == "track" and s.get("track_id"):
+                    from types import SimpleNamespace as _NS
+                    out.append(self._ya_track_item(_NS(
+                        id=str(s["track_id"]), artist=s.get("artist") or "",
+                        title=s.get("name") or s.get("title") or "", duration=s.get("duration") or 0,
+                        album=s.get("album") or ""), object_id))
             return out
 
         if object_id == YA_WAVE:
@@ -428,7 +434,7 @@ class YandexProvider(ServiceProvider):
         track_dicts = []
         mime = self._ya_mime()
         try:
-            tracks = self.t.yandex.get_artist_tracks(artist_id, limit=100)
+            tracks = self.t.page_artist_tracks("yandex", artist_id) or self.t.yandex.get_artist_tracks(artist_id, limit=100)
             for tr in tracks:
                 oid = f"{YA_TR_PREFIX}{tr.id}"
                 url = f"{self.t.base_url}/stream/yandex/{tr.id}"

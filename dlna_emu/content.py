@@ -138,6 +138,14 @@ class ContentTree:
         # Последний просмотренный список треков (только RAM) — чтобы при play
         # сохранить подборку. Browse НЕ пишет на диск и НЕ меняет UpdateID.
         self._last_browsed: Dict[str, dict] = {}
+        # Списки, которые веб-панель листала «глазами ресивера» (readonly) или запустила на ресивере:
+        # key (service@ip) -> [{title, tracks}, ...] (новые первыми, не больше WEB_LISTS_KEEP).
+        # Нужны, чтобы «Далее» и поиск page_url работали, даже если ресивер сам папку не открывал
+        # (UPnP-push, кэш меню ресивера). Состояния ресивера (_current/_active_fid) не трогают.
+        self._web_browsed: Dict[str, list] = {}
+        # Треки страницы артиста из веб-поиска (в том порядке, как их видит пользователь): (site, artist_id) -> (ts, tracks).
+        # Папка сохранённого артиста отдаёт ресиверу ровно этот список — тогда «Далее» и автопереход идут по странице.
+        self._page_artist: "OrderedDict[Tuple[str, str], Tuple[float, list]]" = OrderedDict()
         # (сервис, id трека) → «Исполнитель — Название» для всех когда-либо показанных треков
         # (нужен «Устройствам онлайн», когда трека нет в сохранённых подборках)
         self._track_labels: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
@@ -528,9 +536,17 @@ class ContentTree:
         return re.sub(r"[^\w\-]+", "_", raw, flags=re.UNICODE)[:64] or "pl"
 
 
-    def set_request_client(self, client_ip: str = "") -> None:
-        """IP ресивера для текущего HTTP/UPnP-запроса (Browse/Search/stream)."""
+    def set_request_client(self, client_ip: str = "", readonly: bool = False) -> None:
+        """IP ресивера для текущего HTTP/UPnP-запроса (Browse/Search/stream).
+
+        readonly=True — запрос веб-панели «глазами ресивера»: видим его «Текущий плейлист»,
+        но ничего не запоминаем (иначе просмотр в вебе сдвигал бы состояние ресивера).
+        """
         self._request_tls.client_ip = (client_ip or "").strip()
+        self._request_tls.readonly = bool(readonly)
+
+    def _is_readonly(self) -> bool:
+        return bool(getattr(self._request_tls, "readonly", False))
 
     def _request_client_ip(self) -> str:
         return getattr(self._request_tls, "client_ip", "") or ""
@@ -553,16 +569,70 @@ class ContentTree:
                     keys.append(k)
         return keys
 
+    WEB_LISTS_KEEP = 12
+    PAGE_ARTIST_TTL = 3600.0
+
+    def set_page_artist_tracks(self, site: str, artist_id: str, tracks: list) -> None:
+        if not site or not artist_id or not tracks:
+            return
+        with self._current_lock:
+            self._page_artist[(site, str(artist_id))] = (time.time(), list(tracks))
+            self._page_artist.move_to_end((site, str(artist_id)))
+            while len(self._page_artist) > 16:
+                self._page_artist.popitem(last=False)
+
+    def find_page_artist(self, site: str, track_id: str) -> str:
+        """id артиста, на чьей (недавно открытой) странице есть этот трек — если форма его не передала."""
+        tid = str(track_id)
+        with self._current_lock:
+            items = list(self._page_artist.items())
+        for (st, aid), (ts, tracks) in reversed(items):
+            if st == site and time.time() - ts <= self.PAGE_ARTIST_TTL \
+                    and any(str(getattr(t, "id", "")) == tid for t in tracks):
+                return aid
+        return ""
+
+    def page_artist_tracks(self, site: str, artist_id: str) -> list:
+        """Треки страницы артиста, которую только что открывали в веб-поиске ([] — нет/устарели)."""
+        with self._current_lock:
+            e = self._page_artist.get((site, str(artist_id)))
+        if not e or time.time() - e[0] > self.PAGE_ARTIST_TTL:
+            return []
+        return list(e[1])
+
+    def _remember_web_list(self, key: str, title: str, tracks: List[dict]) -> None:
+        """Запомнить список из веб-панели (только RAM). Дубликат по составу заменяем, новые — первыми."""
+        oids = [t.get("oid") for t in tracks]
+        with self._current_lock:
+            lst = [e for e in (self._web_browsed.get(key) or [])
+                   if [t.get("oid") for t in e.get("tracks") or []] != oids]
+            lst.insert(0, {"title": title or "Плейлист", "tracks": tracks})
+            self._web_browsed[key] = lst[: self.WEB_LISTS_KEEP]
+
+    def remember_web_list(self, service: str, title: str, tracks: List[dict], client_ip: str = "") -> None:
+        """Веб-панель запустила на ресивере client_ip трек из списка tracks — запоминаем список,
+        чтобы «Далее» знало, что играет дальше (даже если ресивер папку сам не открывал)."""
+        if not service or not tracks or service == "radio":
+            return
+        try:
+            self._remember_web_list(self._current_key(service, client_ip or ""), title, list(tracks))
+        except Exception as e:   # noqa: BLE001
+            log.debug("remember_web_list: %s", e)
+
     def set_current_playlist(self, service: str, title: str, tracks: List[dict]) -> None:
         """Запомнить последний просмотренный список (только RAM, без диска и UpdateID).
 
         Вызывается из browse. На диск пишем только при play (advance_current).
         Ключ service@IP — разные ресиверы не перебивают друг друга.
+        readonly-запрос (веб-панель) не трогает состояние ресивера, но список кладём в _web_browsed.
         """
         if not service or not tracks or service == "radio":
             return
         try:
             key = self._current_key(service)
+            if self._is_readonly():
+                self._remember_web_list(key, title, tracks)
+                return
             with self._current_lock:
                 self._last_browsed[key] = {
                     "title": title or "Плейлист",
@@ -997,6 +1067,9 @@ class ContentTree:
             for k in list(self._last_browsed.keys()):
                 if k == svc or k.startswith(svc + "@") or k.startswith(svc + ".a"):
                     del self._last_browsed[k]
+            for k in list(self._web_browsed.keys()):
+                if k == svc or k.startswith(svc + "@") or k.startswith(svc + ".a"):
+                    del self._web_browsed[k]
             for k in list(self._frozen_current.keys()):
                 if k.startswith((f"{svc}:", f"{svc}@", f"{svc}.a")):
                     del self._frozen_current[k]
@@ -1101,6 +1174,12 @@ class ContentTree:
                     for t in (br.get("tracks") or []):
                         if t.get("oid") == track_oid and t.get("page_url"):
                             return t["page_url"]
+            for key, lst in self._web_browsed.items():
+                if key == service or key.startswith(service + "@"):
+                    for br in lst:
+                        for t in (br.get("tracks") or []):
+                            if t.get("oid") == track_oid and t.get("page_url"):
+                                return t["page_url"]
         return ""
 
     DM_WARM_COUNT = 8        # сколько треков drivemusic перепарсить при входе в папку
@@ -1198,6 +1277,12 @@ class ContentTree:
                     for t in (self._last_browsed[key].get("tracks") or []):
                         if t.get("oid") == track_oid:
                             return (t.get("title") or "").strip()
+            for key, lst in list(self._web_browsed.items()):
+                if key == service or key.startswith(service + "@"):
+                    for br in lst:
+                        for t in (br.get("tracks") or []):
+                            if t.get("oid") == track_oid:
+                                return (t.get("title") or "").strip()
         return ""
 
 
@@ -1205,6 +1290,139 @@ class ContentTree:
         for f in self.list_current_folders(service):
             if f.get("id") == folder_id:
                 return dict(f)
+        return None
+
+    @staticmethod
+    def _oid_candidates(service: str, track_id: str) -> List[str]:
+        """Сервер хранит id играющего трека «сырым» (12345, у akniga — «книга:глава»),
+        а в списках треков лежит полный oid (yandex:tr:12345, akniga:ch:книга:глава).
+        Возвращает варианты oid, под которыми этот трек может лежать в списках."""
+        tid = str(track_id or "").strip()
+        base = (service or "").split(".", 1)[0].strip()
+        if not tid:
+            return []
+        out = [tid]
+        if tid.startswith(base + ":"):
+            return out                       # уже полный oid
+        if base == "akniga":
+            bid, _, ch = tid.partition(":")
+            out.append(f"akniga:ch:{bid}:{ch or 'all'}")
+            if ch:
+                out.append(f"akniga:ch:{bid}:all")
+        else:
+            out.append(f"{base}:tr:{tid}")
+        return out
+
+    @staticmethod
+    def _key_of_service(k: str, svc: str) -> bool:
+        base = svc.split(".", 1)[0]
+        return k == svc or k.startswith(svc + "@") or k == base or k.startswith(base + "@") \
+            or k.startswith(base + ".a")
+
+    def _queue_lists(self, service: str, client_ip: str = "", everywhere: bool = False) -> list:
+        """Списки треков площадки для ресивера: (название, треки, id папки). Сначала играющая папка и
+        список ресивера, затем списки, открытые в веб-панели; everywhere=True — добавить списки других
+        ресиверов этой площадки."""
+        svc = self._svc_key(service)
+        key = self._current_key(svc, client_ip or None)
+        lists = []
+        with self._current_lock:
+            folders = self._current.get(key) or self._current.get(svc) or []
+            active = self._active_fid.get(key)
+            ordered = sorted(folders, key=lambda f: 0 if f.get("id") == active else 1)
+            for f in ordered:
+                lists.append((f.get("title") or "", list(f.get("tracks") or []), f.get("id") or ""))
+            lb = self._last_browsed.get(key)
+            if lb:
+                lists.append((lb.get("title") or "", list(lb.get("tracks") or []), ""))
+            for wb in (self._web_browsed.get(key) or []):
+                lists.append((wb.get("title") or "", list(wb.get("tracks") or []), ""))
+            if everywhere:
+                for k, fl in list(self._current.items()):
+                    if k == key or not self._key_of_service(k, svc):
+                        continue
+                    for f in fl or []:
+                        lists.append((f.get("title") or "", list(f.get("tracks") or []), f.get("id") or ""))
+                for k, lb2 in list(self._last_browsed.items()):
+                    if k == key or not self._key_of_service(k, svc):
+                        continue
+                    lists.append((lb2.get("title") or "", list(lb2.get("tracks") or []), ""))
+                for k, wl in list(self._web_browsed.items()):
+                    if k == key or not self._key_of_service(k, svc):
+                        continue
+                    for wb in wl:
+                        lists.append((wb.get("title") or "", list(wb.get("tracks") or []), ""))
+        return lists
+
+    @staticmethod
+    def _oid_matcher(service: str, track_id: str):
+        """Функция «этот трек из списка — тот, что играет». Кроме точного oid сравниваем сырой id
+        с последним сегментом oid: у аккаунтов №2+ oid выглядит как deezer:a1:tr:123."""
+        wanted = set(ContentTree._oid_candidates(service, track_id))
+        raw = str(track_id or "").strip()
+        base = (service or "").split(".", 1)[0]
+        tail = raw if (base != "akniga" and ":" not in raw) else ""
+
+        def match(t: dict) -> bool:
+            o = t.get("oid")
+            if o in wanted:
+                return True
+            return bool(tail) and isinstance(o, str) and o.split(":")[0] == base and o.rsplit(":", 1)[-1] == tail
+        return match
+
+    def peek_queue(self, service: str, track_oid: str, client_ip: str = "", limit: int = 40,
+                   include_current: bool = True) -> dict:
+        """Список этого ресивера, начиная с играющего трека (только чтение).
+
+        track_oid — полный oid или «сырой» id трека из потока (yandex: 12345).
+        include_current=True — первым идёт сам трек (как каталог на ресивере по «Назад»),
+        иначе только треки после него."""
+        out = {"title": "", "index": -1, "total": 0, "tracks": []}
+        if not service or not track_oid:
+            return out
+        try:
+            match = self._oid_matcher(service, track_oid)
+            for everywhere in (False, True):
+                for title, tracks, fid in self._queue_lists(service, client_ip, everywhere):
+                    for i, t in enumerate(tracks):
+                        if match(t):
+                            a = i if include_current else i + 1
+                            out.update(title=title, fid=fid, index=i, total=len(tracks),
+                                       tracks=tracks[a:a + max(1, int(limit))])
+                            return out
+        except Exception as e:   # noqa: BLE001
+            log.debug("peek_queue: %s", e)
+        return out
+
+    def playlist_of_track(self, service: str, track_oid: str, client_ip: str = "") -> dict:
+        """Весь список (плейлист/папка), в котором играет трек, — с самого начала. {title, index, tracks}."""
+        out = {"title": "", "index": -1, "tracks": []}
+        if not service or not track_oid:
+            return out
+        try:
+            match = self._oid_matcher(service, track_oid)
+            for everywhere in (False, True):
+                for title, tracks, _fid in self._queue_lists(service, client_ip, everywhere):
+                    for i, t in enumerate(tracks):
+                        if match(t):
+                            return {"title": title, "index": i, "tracks": [dict(x) for x in tracks]}
+        except Exception as e:   # noqa: BLE001
+            log.debug("playlist_of_track: %s", e)
+        return out
+
+    def find_current_track(self, service: str, track_oid: str, client_ip: str = "") -> Optional[dict]:
+        """Трек (с url потока) по oid из списков ресивера — для запуска из «Далее», если папки уже нет."""
+        return self.find_queue_track(service, client_ip, self._oid_matcher(service, track_oid))
+
+    def find_queue_track(self, service: str, client_ip: str, match) -> Optional[dict]:
+        """Найти в списках ресивера трек, для которого match(track) истинно (только чтение)."""
+        try:
+            for _title, tracks, _fid in self._queue_lists(service, client_ip, True):
+                for t in tracks:
+                    if match(t):
+                        return dict(t)
+        except Exception as e:   # noqa: BLE001
+            log.debug("find_queue_track: %s", e)
         return None
 
     def current_playlist_count(self, service: str) -> int:
@@ -1250,10 +1468,12 @@ class ContentTree:
             # Поэтому позицию мы у себя двигаем (advance_current), а ресиверу отдаём
             # прежний снимок, пока папка играет. Подрезанный список он увидит, когда
             # включат другой плейлист или другую площадку (радио, файлы и т.д.).
+            ro = self._is_readonly()      # веб-панель только смотрит — состояние ресивера не трогаем
             with self._current_lock:
                 ckey = self._current_key(service)
-                self._active_fid[ckey] = fid
-                self._last_browsed.pop(ckey, None)
+                if not ro:
+                    self._active_fid[ckey] = fid
+                    self._last_browsed.pop(ckey, None)
                 tracks = self._frozen_current.get(freeze_key)
                 if tracks is None:
                     # снимка нет (папка не играет или эмулятор перезапущен): берём с метки
@@ -1262,9 +1482,10 @@ class ContentTree:
                     snap = folder.get("snap_start")
                     start = int(snap) if snap is not None else int(folder.get("start_index") or 0)
                     tracks = all_tracks[start:] if start > 0 else all_tracks
-                    self._frozen_current[freeze_key] = tracks
-                    self._frozen_current_ts[freeze_key] = time.time()
-            if service == "drivemusic":
+                    if not ro:
+                        self._frozen_current[freeze_key] = tracks
+                        self._frozen_current_ts[freeze_key] = time.time()
+            if service == "drivemusic" and not ro:
                 st_ = getattr(self._request_tls, "start_index", None)
                 rc_ = getattr(self._request_tls, "req_count", None)
                 if st_ is not None and int(st_ or 0) == 0 and int(rc_ or 0) != 1:
@@ -1360,6 +1581,27 @@ class ContentTree:
             if len(self._saved) > SAVED_LIMIT:
                 del self._saved[:-SAVED_LIMIT]
 
+    def add_saved_track(self, site: str, track_id: str, title: str, query: str = "", artist: str = "",
+                        duration: int = 0, album: str = "", name: str = "") -> bool:
+        """Отдельный трек в «🔍 Мои поиски» площадки (Deezer, Яндекс, КИОН, Звук)."""
+        attr = self._HIST_ATTRS.get(site)
+        track_id = str(track_id or "").strip()
+        if not attr or not track_id:
+            return False
+        sid = f"{site}-track-{track_id}"
+        with getattr(self, attr + "_lock"):
+            lst = getattr(self, attr)
+            if any(s.get("id") == sid for s in lst):
+                return True
+            lst.append({
+                "id": sid, "type": "track", "track_id": track_id, "title": title or f"Track {track_id}",
+                "name": name or "", "artist": artist, "duration": int(duration or 0), "album": album, "query": query,
+            })
+            if len(lst) > SAVED_LIMIT:
+                del lst[:-SAVED_LIMIT]
+        self.bump_update_id()
+        return True
+
     def remove_saved(self, sid: str) -> None:
         with self._saved_lock:
             self._saved[:] = [s for s in self._saved if s.get("id") != sid]
@@ -1387,6 +1629,23 @@ class ContentTree:
             })
             if len(self._dm_saved) > SAVED_LIMIT:
                 del self._dm_saved[:-SAVED_LIMIT]
+
+    def add_dm_saved_track(self, track_id: str, title: str, query: str = "", page_url: str = "",
+                           artist: str = "", duration: int = 0) -> None:
+        track_id = str(track_id or "").strip()
+        if not track_id:
+            return
+        with self._dm_saved_lock:
+            sid = f"dmt{track_id}"
+            if any(s.get("id") == sid for s in self._dm_saved):
+                return
+            self._dm_saved.append({
+                "id": sid, "type": "track", "track_id": track_id, "title": title or f"Track {track_id}",
+                "artist": artist, "duration": int(duration or 0), "page_url": page_url, "query": query,
+            })
+            if len(self._dm_saved) > SAVED_LIMIT:
+                del self._dm_saved[:-SAVED_LIMIT]
+        self.bump_update_id()
 
     def remove_dm_saved(self, sid: str) -> None:
         with self._dm_saved_lock:
@@ -1890,6 +2149,23 @@ class ContentTree:
     def zy_saved_searches(self) -> List[dict]:
         with self._zy_saved_lock:
             return self._hist(self._zy_saved)
+
+    def add_zy_saved_track(self, track_id: str, title: str, query: str = "",
+                           artist: str = "", duration: int = 0, album: str = "") -> None:
+        track_id = str(track_id or "").strip()
+        if not track_id:
+            return
+        with self._zy_saved_lock:
+            sid = f"zy-track-{track_id}"
+            if any(s.get("id") == sid for s in self._zy_saved):
+                return
+            self._zy_saved.append({
+                "id": sid, "type": "track", "track_id": track_id, "title": title or f"Track {track_id}",
+                "artist": artist, "duration": int(duration or 0), "album": album, "query": query,
+            })
+            if len(self._zy_saved) > SAVED_LIMIT:
+                del self._zy_saved[:-SAVED_LIMIT]
+        self.bump_update_id()
 
     def add_zy_saved_artist(self, artist_id: str, name: str, query: str = "") -> None:
         artist_id = str(artist_id or "").strip()

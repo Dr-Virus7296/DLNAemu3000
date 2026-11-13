@@ -408,6 +408,8 @@ class CoverService:
         self._radio_ph: Dict[str, Cover] = {}
         self.kion_size = "300x300"
         self.files = files
+        self.netstorage = None                # NetStorageManager — задаётся в server.py (обложки /cover/net/…)
+        self._net_dirs: Dict[str, Tuple[float, Optional[Cover]]] = {}
         self.max_bytes = int(max_bytes)
         # исходник тяжелее max_bytes допустим, если его можно ужать через Pillow
         self.max_src_bytes = max(self.max_bytes, 12 * 1024 * 1024) if Image else self.max_bytes
@@ -518,6 +520,8 @@ class CoverService:
                 res = self._zvuk(ident)
             elif kind == "zaycev":
                 res = self._zaycev(ident)
+            elif kind == "net":
+                res = self._net(ident)
             else:
                 res = None
         except Exception as e:
@@ -529,6 +533,103 @@ class CoverService:
         else:
             self._set_miss(key)
         return res
+
+    # --- сетевые хранилища (WebDAV / FTP)
+    _NET_HEAD = {".mp3": 8 * 1024 * 1024, ".flac": 4 * 1024 * 1024}
+
+    @staticmethod
+    def _net_read(st, rel: str, limit: int) -> bytes:
+        """Первые limit байт удалённого файла (соединение закрываем, не дочитывая)."""
+        rd = st.open_read(rel, 0, None)
+        try:
+            buf = bytearray()
+            while len(buf) < limit:
+                chunk = rd.read(min(64 * 1024, limit - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+            return bytes(buf)
+        finally:
+            rd.close()
+
+    def _net_folder_image(self, st, parent: str, stem: str) -> Optional[Cover]:
+        """cover.jpg / folder.jpg … в папке хранилища; результат общий для всех треков папки."""
+        key = f"{st.sid}/{parent}"
+        with self._lock:
+            hit = self._net_dirs.get(key)
+            if hit and time.time() - hit[0] < 300:
+                return hit[1]
+        found: Optional[Cover] = None
+        try:
+            names = {e.name.lower(): e.name for e in st._list_raw(parent)
+                     if not e.is_dir and e.name.lower().endswith(IMAGE_EXT)}
+            pick = None
+            for ext in IMAGE_EXT:                       # «Трек.flac» ↔ «Трек.jpg»
+                if stem and (stem.lower() + ext) in names:
+                    pick = names[stem.lower() + ext]
+                    break
+            if pick is None:
+                for base in FOLDER_NAMES:
+                    for ext in IMAGE_EXT:
+                        if base + ext in names:
+                            pick = names[base + ext]
+                            break
+                    if pick:
+                        break
+            if pick is None:
+                for low, orig in names.items():
+                    if low.startswith(("albumart", "cover", "folder", "front")):
+                        pick = orig
+                        break
+            if pick is None and len(names) == 1:
+                pick = next(iter(names.values()))
+            if pick:
+                data = self._net_read(st, f"{parent}/{pick}" if parent else pick, self.max_src_bytes + 1)
+                mime = sniff_mime(data)
+                if mime and len(data) <= self.max_src_bytes:
+                    found = (data, mime)
+        except Exception as e:
+            log.debug("net folder cover %s: %s", key, e)
+        with self._lock:
+            if len(self._net_dirs) > 200:
+                self._net_dirs.clear()
+            self._net_dirs[key] = (time.time(), found)
+        return found
+
+    def _net(self, ident: str) -> Optional[Cover]:
+        """/cover/net/<sid>/<путь> — картинка из папки хранилища или встроенная в файл (mp3/flac)."""
+        from .netstorage import norm_rel
+        mgr = self.netstorage
+        sid, _, rel = (ident or "").partition("/")
+        st = mgr.get(sid) if mgr else None
+        if st is None or not rel:
+            return None
+        rel = norm_rel(rel)
+        parent, _, name = rel.rpartition("/")
+        with self._io_sem:
+            hit = self._net_folder_image(st, parent, Path(name).stem)
+            if hit:
+                return hit
+            ext = Path(name).suffix.lower()
+            limit = self._NET_HEAD.get(ext)
+            if not limit:
+                return None
+            head = self._net_read(st, rel, limit)
+            if ext == ".mp3" and head[:3] == b"ID3":
+                tag = 10 + _synchsafe(head[6:10])
+                if tag > len(head) and tag <= limit:
+                    head = head + self._net_read(st, rel, tag)[len(head):]
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                fp = os.path.join(td, "t" + ext)
+                with open(fp, "wb") as f:
+                    f.write(head)
+                data = embedded_cover(fp)
+            if data and len(data) <= self.max_src_bytes:
+                mime = sniff_mime(data)
+                if mime:
+                    return data, mime
+        return None
 
     # --- приведение к «ресиверному» виду: baseline-JPEG, не больше max_px
     def _normalize(self, cov: Cover) -> Cover:

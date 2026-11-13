@@ -976,6 +976,45 @@ class ZvukClient:
         self._tracks_cache[cache_key] = (time.time(), tracks)
         return tracks
 
+    def get_artist_albums(self, artist_id: str, limit: int = 300) -> List[dict]:
+        """Релизы исполнителя: [{id,title,year,nb_tracks,record_type}] (пусто, если API не ответил)."""
+        aid = str(artist_id or "").strip()
+        if not aid or not self.enabled:
+            return []
+        cache_key = f"artalb:{aid}"
+        cached = self._tracks_cache.get(cache_key)
+        if cached and time.time() - cached[0] < self.cache_sec:
+            return list(cached[1])
+        out: List[dict] = []
+        # сначала с полем type, затем без него (если схема не знает такого поля)
+        for fields in ("id title date type", "id title date"):
+            gql = """
+            query getArtistReleases($id: ID!) {
+              getArtists(ids: [$id]) {
+                id
+                releases(limit: %d) { %s }
+              }
+            }
+            """ % (min(limit, 300), fields)
+            data = self._gql(gql, {"id": aid}, "getArtistReleases")
+            arts = (data or {}).get("getArtists") or (data or {}).get("get_artists") or []
+            rel = (arts[0].get("releases") if arts and isinstance(arts[0], dict) else None)
+            if isinstance(rel, dict):
+                rel = rel.get("items")
+            if rel:
+                for r in rel:
+                    if not isinstance(r, dict) or not r.get("id"):
+                        continue
+                    rtype = str(r.get("type") or "").lower()
+                    out.append({
+                        "id": str(r["id"]), "title": r.get("title") or "",
+                        "year": str(r.get("date") or "")[:4], "nb_tracks": 0,
+                        "record_type": rtype or "album",
+                    })
+                break
+        self._tracks_cache[cache_key] = (time.time(), out)
+        return out
+
     def get_release_tracks(self, release_id: str) -> List[ZvTrack]:
         rid = str(release_id or "").strip()
         if not rid or not self.enabled:

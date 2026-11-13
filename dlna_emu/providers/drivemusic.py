@@ -50,6 +50,15 @@ class DriveMusicProvider(ServiceProvider):
                         f"👤 {s['title']}",
                         0,
                     ))
+                elif s.get("type") == "track" and s.get("track_id"):
+                    tid = str(s["track_id"])
+                    if s.get("page_url"):
+                        self.t.drivemusic.register_track(tid, s["page_url"])
+                    out.append(self.t._item(
+                        f"{DM_TR_PREFIX}{tid}", object_id, s.get("title") or tid,
+                        f"{self.t.base_url}/stream/drivemusic/{tid}",
+                        mime="audio/mpeg", artist=s.get("artist") or "", duration=s.get("duration") or 0,
+                    ))
             return out
 
         if object_id.startswith(DM_ARTIST_PREFIX):

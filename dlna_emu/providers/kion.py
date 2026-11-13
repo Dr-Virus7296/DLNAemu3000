@@ -287,6 +287,12 @@ class KionProvider(ServiceProvider):
                         f"💿 {s['title']}",
                         0,
                     ))
+                elif s.get("type") == "track" and s.get("track_id"):
+                    from types import SimpleNamespace as _NS
+                    out.append(self._kion_track_item(_NS(
+                        id=str(s["track_id"]), artist=s.get("artist") or "",
+                        title=s.get("name") or s.get("title") or "", duration=s.get("duration") or 0,
+                        album=s.get("album") or ""), object_id))
             return out
 
         if object_id == KION_WAVE:
@@ -418,7 +424,7 @@ class KionProvider(ServiceProvider):
         track_dicts = []
         mime = self._kion_mime()
         try:
-            tracks = self.t.kion.get_artist_tracks(artist_id, limit=100)
+            tracks = self.t.page_artist_tracks("kion", artist_id) or self.t.kion.get_artist_tracks(artist_id, limit=100)
             for tr in tracks:
                 oid = f"{KION_TR_PREFIX}{tr.id}"
                 url = f"{self.t.base_url}/stream/kion/{tr.id}"

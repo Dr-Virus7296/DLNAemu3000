@@ -35,6 +35,28 @@ trace_log = logging.getLogger("dlna_emu.trace")
 # при старте и на лету из webui при сохранении настроек).
 _TRACE_CFG = {"enabled": True, "covers": False}
 
+
+def _human(s: str, max_len: int = 0) -> str:
+    """Для логов: percent-encoding → нормальный UTF-8 (русский в консоли читаемый).
+
+    Пути/oid приходят как files:%2Ftmp%2F...%D1%80%D0%BE%D0%BA... — в логе хотим
+    files:/tmp/.../рок/...  Повторяем unquote на случай двойного кодирования.
+    """
+    if not s:
+        return s
+    try:
+        out = s
+        for _ in range(3):
+            nxt = unquote(out)
+            if nxt == out:
+                break
+            out = nxt
+        if max_len and len(out) > max_len:
+            return out[: max_len - 1] + "…"
+        return out
+    except Exception:
+        return s
+
 # IP устройства -> {service, track, ts, title, cover, streaming}
 ACTIVE_CLIENTS: dict = {}
 _ACTIVE_LOCK = __import__("threading").Lock()
@@ -45,6 +67,10 @@ _REQ = __import__("threading").local()
 _KEEPALIVE_INTERVAL = 30
 _KEEPALIVE_STARTED = False
 
+
+# Открытые «полные» потоки книг akniga: ip ресивера -> upstream-ответ (см. _stream_akniga_full)
+_AK_FULL_ACTIVE: dict = {}
+_AK_FULL_LOCK = threading.Lock()
 
 # Какую радиостанцию слушает каждый ресивер: ip -> (pid, index, ts).
 # Живёт, пока ресивер не запросит другой поток (радио играет часами).
@@ -99,7 +125,7 @@ def _safe(fn):
 
 def update_active_client(ip: str, service: str, title: str, track_id: str = "",
                          cover: str = "", streaming: bool = True,
-                         path: str = "", station_url: str = "") -> None:
+                         path: str = "", station_url: str = "", extra: Optional[dict] = None) -> None:
     if not ip:
         return
     try:
@@ -121,10 +147,16 @@ def update_active_client(ip: str, service: str, title: str, track_id: str = "",
             "service": service,
             "title": title or track_id or "?",
             "track_id": track_id,
+            "path": path or "",
             "cover": cov or prev.get("cover") or "",
             "streaming": bool(streaming),
             "ts": time.time(),
+            # когда ресивер взял ЭТОТ трек (не обновляется, пока track_id тот же)
+            "since": prev.get("since", time.time()) if (prev.get("track_id") == track_id
+                                                       and prev.get("service") == service) else time.time(),
         }
+        if extra:                                           # напр. source=usb: трек подменён файлом с накопителя
+            ACTIVE_CLIENTS[ip].update(extra)
     _ensure_keepalive()
 
 
@@ -267,7 +299,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             return
         ip = self.client_address[0] if self.client_address else "?"
         if cover and not _TRACE_CFG.get("covers"):
-            trace_log.debug("[%s] %s %s", ip, method, self.path)
+            trace_log.debug("[%s] %s %s", ip, method, _human(self.path))
             return
 
         soap = (
@@ -285,10 +317,11 @@ class DLNAHandler(BaseHTTPRequestHandler):
         if ua:
             bits.append(f"UA={ua[:60]}")
         tail = (" | " + " ".join(bits)) if bits else ""
+        pretty_path = _human(self.path)
         if extra:
-            trace_log.info("[%s] %s %s %s%s", ip, method, self.path, extra, tail)
+            trace_log.info("[%s] %s %s %s%s", ip, method, pretty_path, extra, tail)
         else:
-            trace_log.info("[%s] %s %s%s", ip, method, self.path, tail)
+            trace_log.info("[%s] %s %s%s", ip, method, pretty_path, tail)
 
     def _send(self, code: int, body: bytes, content_type: str = "text/xml; charset=utf-8"):
         self.send_response(code)
@@ -402,6 +435,11 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self._serve_cover(m.group(1), m.group(3), acc=int(m.group(2) or 0))
             return
 
+        m = re.match(r"^/cover/net/(.+)$", path)
+        if m:
+            self._serve_cover("net", unquote(m.group(1)))
+            return
+
         m = re.match(r"^/cover/(file|local)/(.+)$", path)
         if m:
             ident = m.group(2)
@@ -428,6 +466,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        if self._try_usb_substitute(path, head_only):
+            return
+
         m = re.match(r"^/stream/radio/([^/]+)/(\d+)$", path)
         if m:
             self._stream_radio(unquote(m.group(1)), int(m.group(2)))
@@ -452,11 +493,13 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/stream/akniga/(\d+)/(\d+)$", path)
         if m:
+            self._akniga_learn(m.group(1), f"akniga:ch:{m.group(1)}:{m.group(2)}")
             self._stream_akniga(m.group(1), int(m.group(2)))
             return
 
         m = re.match(r"^/stream/akniga/(\d+)$", path)
         if m:
+            self._akniga_learn(m.group(1), f"akniga:ch:{m.group(1)}:all")
             self._stream_akniga_full(m.group(1))
             return
 
@@ -542,11 +585,11 @@ class DLNAHandler(BaseHTTPRequestHandler):
             flag = _xml_arg(text, "BrowseFlag") or "?"
             idx = _xml_arg(text, "StartingIndex") or "0"
             cnt = _xml_arg(text, "RequestedCount") or "0"
-            extra = f"Browse oid={oid!r} flag={flag} start={idx} count={cnt}"
+            extra = f"Browse oid={_human(oid)!r} flag={flag} start={idx} count={cnt}"
         elif action_name == "Search":
             oid = _xml_arg(text, "ContainerID") or "?"
             crit = _xml_arg(text, "SearchCriteria") or ""
-            extra = f"Search cid={oid!r} criteria={crit[:150]!r}"
+            extra = f"Search cid={_human(oid)!r} criteria={_human(crit, 150)!r}"
         self._trace("POST", extra)
 
         if "ContentDirectory" in path or "ContentDirectory" in soap_action:
@@ -619,6 +662,135 @@ class DLNAHandler(BaseHTTPRequestHandler):
         if tree is not None and hasattr(tree, "account_scope"):
             return tree.account_scope(service, int(idx))
         return contextlib.nullcontext()
+
+    # ---------- подмена потока стриминга файлом с USB ----------------------
+
+    _USB_STREAM_RE = re.compile(r"^/stream/(deezer|yandex|zvuk|kion|drivemusic|zaycev|promodj)/(?:a(\d+)/)?(\d+)$")
+
+    def _try_usb_substitute(self, path: str, head_only: bool) -> bool:
+        """Ресивер просит трек площадки (/stream/<площадка>/<id>) — если он есть на USB, отдаём файл оттуда.
+        URL, заголовки и поведение для ресивера те же, что у стриминга: он не знает о подмене.
+
+        Два этапа: (1) решение «есть ли файл» — любая ошибка здесь безопасна, играет площадка;
+        (2) отправка — после первого байта ответа к площадке возвращаться НЕЛЬЗЯ (второй HTTP-ответ в тот же
+        сокет ломает поток и ресивер останавливается), поэтому дальше всегда True, а сбой пишется в лог."""
+        m = self._USB_STREAM_RE.match(path)
+        usb = getattr(self.server, "usb", None)
+        if not m or usb is None:
+            return False
+        site, tid = m.group(1), m.group(3)
+        ip = self.client_address[0] if self.client_address else ""
+        try:
+            if not usb.enabled():
+                return False
+            t0 = time.time()
+            rec = usb.lookup(site, tid, ip)
+            dt = time.time() - t0
+            if dt > 0.7:
+                log.info("USB: поиск файла для %s/%s занял %.1f с (ресивер всё это время ждёт ответа)", site, tid, dt)
+            if not head_only:
+                usb.prefetch(site, tid, ip)                 # пока играет этот — готовим следующий
+            if not rec or not os.path.isfile(rec["path"]):
+                if not head_only:
+                    log.info("USB: для %s/%s файла на накопителе нет — играет площадка", site, tid)
+                return False
+            if not head_only:
+                label = (f"{rec.get('artist_raw') or rec.get('a')} — {rec.get('title_raw') or rec.get('t')}").strip(" —")
+                tree = getattr(self.server, "tree", None)
+                update_active_client(ip, site, label, tid, path=rec["path"],
+                                     extra={"source": "usb", "usb_path": rec["path"]})
+                try:
+                    if tree and hasattr(tree, "advance_current"):
+                        tree.advance_current(site, f"{site}:tr:{tid}", client_ip=ip)
+                    if site == "yandex" and tree and hasattr(tree, "on_yandex_track_playing"):
+                        tree.on_yandex_track_playing(tid)
+                except Exception as e:                      # noqa: BLE001
+                    log.debug("usb substitute bookkeeping: %s", e)
+                log.info("USB вместо %s/%s: %s (Range=%s)", site, tid, os.path.basename(rec["path"]),
+                         self.headers.get("Range") or "-")
+        except Exception as e:                              # noqa: BLE001
+            log.warning("usb substitute %s: %s — играет площадка", path, e)
+            return False
+        # ---- этап 2: решение принято, назад к площадке дороги нет ----
+        try:
+            return self._send_usb_file(rec["path"], ip, f"{site}/{tid}")
+        except Exception:                                   # noqa: BLE001
+            log.exception("USB-стрим %s/%s: сбой при отправке", site, tid)
+            return True
+
+    def _send_usb_file(self, path: str, client_ip: str, tag: str = "") -> bool:
+        """Отдать файл с USB. False — файл не открылся ДО отправки заголовков (можно играть площадку);
+        True — ответ начат/отдан (дальше только лог)."""
+        from .files_lib import mime_for
+        try:
+            size = os.path.getsize(path)
+            fh = open(path, "rb")
+        except OSError as e:
+            log.warning("USB-стрим %s: не открылся %s: %r — играет площадка", tag, os.path.basename(path), e)
+            return False
+        with fh:
+            rng = self._parse_range(size)
+            if rng is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return True
+            start, end, partial = rng
+            length = end - start + 1
+            try:
+                self.send_response(206 if partial else 200)
+                self.send_header("Content-Type", mime_for(path))
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                if partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                return True
+            if self.command == "HEAD":
+                return True
+            sent = 0
+            err = None
+            t0 = time.time()
+            try:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(64 * 1024, left))
+                    if not chunk:
+                        break                               # файл «закончился» раньше размера — см. предупреждение ниже
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                    left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
+                err = ("rx", e)                             # ресивер сам закрыл соединение
+            except OSError as e:                            # EIO/таймаут: чаще всего чтение USB или запись в сокет
+                err = ("os", e)
+            finally:
+                try:
+                    from . import stats as _stats
+                    _st = _stats.get_stats()
+                    if _st is not None and client_ip and not partial:
+                        _st.progress(client_ip, sent, size)
+                except Exception:                           # noqa: BLE001
+                    pass
+            pct = int(100 * sent / length) if length else 100
+            rng_h = self.headers.get("Range") or "-"
+            if err and err[0] == "rx":
+                log.info("USB-стрим %s: ресивер закрыл соединение на %d%% (%d из %d Б, %.1f с, Range=%s)",
+                         tag, pct, sent, length, time.time() - t0, rng_h)
+            elif err:
+                log.warning("USB-стрим %s: ОШИБКА на %d%% (%d из %d Б): %r — поток оборван, ресивер остановится",
+                            tag, pct, sent, length, err[1])
+            elif sent < length:
+                log.warning("USB-стрим %s: файл отдан не полностью: %d из %d Б (читалось с USB, Range=%s)",
+                            tag, sent, length, rng_h)
+            else:
+                log.info("USB-стрим %s: отдан целиком %d Б за %.1f с (Range=%s)", tag, sent, time.time() - t0, rng_h)
+            return True
 
     def _stream_radio(self, pid: str, index: int):
         radio: RadioLibrary = self.server.radio  # type: ignore
@@ -836,6 +1008,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     pass
         except self._CONN_ERRORS:
             log.debug("deezer stream: client aborted %s", track_id)
+        except Exception as e:
+            # CDN оборвался и докачать не удалось — закрываем соединение
+            log.warning("deezer stream %s: %s", track_id, e)
         finally:
             if is_resp:
                 try:
@@ -936,16 +1111,58 @@ class DLNAHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _akniga_learn(self, bid: str, oid: str) -> None:
+        """После перезапуска эмулятора реестр bid→книга пуст: берём страницу книги из «Текущего плейлиста»
+        (там сохранён page_url), и ссылка на поток получается заново."""
+        try:
+            ak = getattr(self.server, "akniga", None)
+            tree = getattr(self.server, "tree", None)
+            if ak is None or tree is None:
+                return
+            page = tree.resolve_track_page_url("akniga", oid) or ""
+            if not page:
+                alt = "all" if not oid.endswith(":all") else "0"
+                page = tree.resolve_track_page_url("akniga", oid.rsplit(":", 1)[0] + ":" + alt) or ""
+            if page:
+                ak.learn(bid, page_url=page)
+        except Exception:
+            log.debug("akniga learn", exc_info=True)
+
     def _stream_akniga_full(self, bid: str):
         """Целиком mp3 книги, с пробросом Range (файлы бывают на сотни МБ)."""
         ak = getattr(self.server, "akniga", None)
         rng = self.headers.get("Range") or ""
+        client_ip = self.client_address[0] if self.client_address else ""
+        t0 = time.time()
+        # Страховка: ресивер при повторном запуске открывает новое соединение, а старое
+        # может «висеть» (мы блокируемся на записи, upstream держит сокет). Закрываем прежний.
+        if self.command != "HEAD":
+            with _AK_FULL_LOCK:
+                old = _AK_FULL_ACTIVE.pop(client_ip, None)
+            if old is not None:
+                try:
+                    old.close()
+                    log.info("akniga full %s: закрыт предыдущий поток для %s", bid, client_ip)
+                except Exception:
+                    pass
         resp = ak.open_mp3(bid, rng) if ak else None
         if resp is None:
+            log.warning("akniga full %s: upstream недоступен (range=%r)", bid, rng)
             self._send(503, b"akniga stream unavailable", "text/plain")
             return
+        if self.command != "HEAD":
+            with _AK_FULL_LOCK:
+                _AK_FULL_ACTIVE[client_ip] = resp
+        log.info(
+            "akniga full %s: %s %s range=%r → upstream %s type=%s len=%s ranges=%s enc=%s (%.1f c)",
+            bid, self.command, client_ip, rng, resp.status_code,
+            resp.headers.get("Content-Type"), resp.headers.get("Content-Length"),
+            resp.headers.get("Accept-Ranges"), resp.headers.get("Content-Encoding"),
+            time.time() - t0,
+        )
+        sent = 0
+        why = "конец данных"
         try:
-            client_ip = self.client_address[0] if self.client_address else ""
             _book = None
             try:
                 _book, _ = ak.find_chapter(bid, 0)
@@ -974,15 +1191,25 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     continue
                 try:
                     self.wfile.write(chunk)
-                except self._CONN_ERRORS:
+                    sent += len(chunk)
+                except self._CONN_ERRORS as e:
+                    why = f"ресивер закрыл соединение ({type(e).__name__})"
                     break
-        except self._CONN_ERRORS:
-            log.debug("akniga full: client aborted %s", bid)
+        except self._CONN_ERRORS as e:
+            why = f"ресивер закрыл соединение до отправки данных ({type(e).__name__})"
+        except Exception as e:  # обрыв upstream (таймаут/сброс источника)
+            why = f"ошибка источника: {type(e).__name__}: {e}"
         finally:
             try:
                 resp.close()
             except Exception:
                 pass
+            with _AK_FULL_LOCK:
+                if _AK_FULL_ACTIVE.get(client_ip) is resp:
+                    _AK_FULL_ACTIVE.pop(client_ip, None)
+            if self.command != "HEAD":
+                log.info("akniga full %s: отдано %.1f МБ за %.1f c — %s",
+                         bid, sent / 1048576.0, time.time() - t0, why)
 
     def _stream_akniga(self, bid: str, index: int):
         """Глава книги: ffmpeg → CBR MP3 с точным размером.
@@ -2088,7 +2315,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 trace_log.debug(
                     "[%s] <- Browse oid=%s flag=%s n=%d total=%d",
                     self.client_address[0] if self.client_address else "?",
-                    object_id, flag, n, total,
+                    _human(object_id), flag, n, total,
                 )
                 inner = (
                     f"<Result>{escape(didl)}</Result>"
@@ -2419,10 +2646,23 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     except Exception as e:
         log.warning("radio popular: %s", e)
     from .accounts import AccountPool
+    _cfg_dir = os.path.dirname(os.path.abspath(config_path)) or "."
+    _dz_unavail = deezer_cfg.get("unavailable_path") or os.path.join(_cfg_dir, "deezer_unavailable.txt")
+    _dz_ttl = int(deezer_cfg.get("unavailable_ttl_sec") or 7 * 24 * 3600)
+    from .deezer_cdn import get_cdn_health
+    get_cdn_health().configure(
+        block_days=deezer_cfg.get("cdn_block_days", 3),
+        fail_threshold=deezer_cfg.get("cdn_fail_threshold", 3),
+        fail_window_min=deezer_cfg.get("cdn_fail_window_min", 10),
+        stall_sec=deezer_cfg.get("cdn_stall_sec", 0.5),
+        path=deezer_cfg.get("cdn_blocked_path") or os.path.join(_cfg_dir, "deezer_cdn_blocked.json"),
+    )
     deezer = AccountPool("deezer", lambda tok: DeezerClient(
         arl=tok,
-        quality=deezer_cfg.get("quality") or "mp3_128",
+        quality=deezer_cfg.get("quality") or "auto",
         cache_sec=int(deezer_cfg.get("cache_sec") or 300),
+        unavailable_path=_dz_unavail,
+        unavailable_ttl_sec=_dz_ttl,
     ), deezer_cfg.get("arl"))
     deezer.login_all()
 
@@ -2635,8 +2875,27 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     httpd.promodj = promodj  # type: ignore
     httpd.zaycev = zaycev  # type: ignore
     httpd.files = files  # type: ignore
+    try:
+        from .usb_index import UsbIndex
+
+        def _usb_cfg() -> dict:
+            try:
+                from . import webui as _w
+                c = _w._cfg() or cfg
+            except Exception:                               # noqa: BLE001
+                c = cfg
+            return c.get("usb_sync") or {}
+        usb = UsbIndex(_usb_cfg, lambda: [str(r) for r in getattr(files, "roots", [])] if files else [],
+                       os.path.join(os.path.dirname(os.path.abspath(config_path)) or ".", "usb_index.json"),
+                       lambda: tree, lambda site: getattr(httpd, site, None))
+        httpd.usb = usb  # type: ignore
+        usb.start()
+    except Exception as e:                                  # noqa: BLE001
+        log.warning("usb index: %s", e)
+        httpd.usb = None  # type: ignore
     httpd.netstorage = netstorage  # type: ignore
     httpd.covers = covers  # type: ignore
+    covers.netstorage = netstorage
     tree.covers_svc = covers  # type: ignore
     httpd.friendly_name = name  # type: ignore
     httpd.device_uuid = device_uuid  # type: ignore
@@ -2688,6 +2947,7 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
             promodj=promodj,
             zaycev=zaycev,
             tree=tree,
+            usb=getattr(httpd, "usb", None),
             announce_ip=announce_ip,
             ssdp=ssdp,
         )

@@ -13,6 +13,16 @@ log = logging.getLogger("dlna_emu.content.deezer")
 class DeezerProvider(ServiceProvider):
     root_id = "deezer"
 
+    def _mime(self) -> str:
+        """Реальный предпочтительный mime по quality/возможностям аккаунта."""
+        dz = getattr(self.t, "deezer", None)
+        if dz is not None and hasattr(dz, "preferred_mime"):
+            try:
+                return dz.preferred_mime()
+            except Exception:
+                pass
+        return "audio/flac"
+
     def children(self, object_id: str) -> List[str]:
         if object_id == DEEZER:
             items = []
@@ -80,6 +90,13 @@ class DeezerProvider(ServiceProvider):
                         f"💿 {s['title']}",
                         0,
                     ))
+                elif s["type"] == "track" and s.get("track_id"):
+                    out.append(self.t._item(
+                        f"deezer:tr:{s['track_id']}", object_id, s.get("title") or str(s["track_id"]),
+                        f"{self.t.base_url}/stream/deezer/{s['track_id']}",
+                        mime=self._mime(), artist=s.get("artist") or "",
+                        duration=s.get("duration") or 0, album=s.get("album") or "",
+                    ))
             return out
 
         if object_id.startswith("deezer:saved:artist:"):
@@ -131,12 +148,17 @@ class DeezerProvider(ServiceProvider):
             # название плейлиста (не ID)
             pl_title = ""
             try:
-                for pl in list(self.t.deezer.get_playlists() or []) + list(self.t.deezer.get_explore() or []):
-                    if str(getattr(pl, "id", "")) == str(pl_id):
-                        pl_title = (getattr(pl, "title", None) or "").strip()
+                for src in (self.t.deezer.get_playlists, self.t.deezer.get_explore):   # explore — только если не нашли
+                    for pl in (src() or []):
+                        if str(getattr(pl, "id", "")) == str(pl_id):
+                            pl_title = (getattr(pl, "title", None) or "").strip()
+                            break
+                    if pl_title:
                         break
             except Exception:
                 pass
+            if pl_id == "0" and not pl_title:
+                pl_title = "Любимые треки"
             if not pl_title:
                 pl_title = f"Плейлист {pl_id}"
             tracks = self.t.deezer.get_tracks(pl_id)
@@ -152,7 +174,7 @@ class DeezerProvider(ServiceProvider):
                         object_id,
                         title,
                         url,
-                        mime="audio/flac",
+                        mime=self._mime(),
                         artist=tr.artist,
                         duration=tr.duration,
                         album=tr.album,
@@ -160,7 +182,7 @@ class DeezerProvider(ServiceProvider):
                 )
                 track_dicts.append({
                     "oid": oid, "title": title, "url": url,
-                    "mime": "audio/flac", "artist": tr.artist or "",
+                    "mime": self._mime(), "artist": tr.artist or "",
                     "duration": tr.duration or 0, "album": tr.album or "",
                 })
             if track_dicts:
@@ -178,7 +200,8 @@ class DeezerProvider(ServiceProvider):
             0,
         ))
         try:
-            tracks = self.t.deezer.get_artist_top_tracks(artist_id, limit=50)
+            tracks = self.t.page_artist_tracks("deezer", artist_id) or self.t.deezer.get_artist_top_tracks(artist_id, limit=50)
+            track_dicts = []
             for tr in tracks:
                 url = f"{self.t.base_url}/stream/deezer/{tr.id}"
                 title = f"{tr.artist} — {tr.title}" if tr.artist else tr.title
@@ -187,11 +210,19 @@ class DeezerProvider(ServiceProvider):
                     parent_id,
                     f"🎵 {title}",
                     url,
-                    mime="audio/flac",
+                    mime=self._mime(),
                     artist=tr.artist,
                     duration=tr.duration,
                     album=tr.album,
                 ))
+                track_dicts.append({
+                    "oid": f"deezer:tr:{tr.id}", "title": title, "url": url,
+                    "mime": self._mime(), "artist": tr.artist or "",
+                    "duration": tr.duration or 0, "album": tr.album or "",
+                })
+            if track_dicts:   # без этого «Далее» и «Текущий плейлист» не знают список артиста
+                self.t.set_current_playlist(
+                    "deezer", (tracks[0].artist if tracks else "") or f"Артист {artist_id}", track_dicts)
         except Exception as e:
             log.warning("artist contents %s: %s", artist_id, e)
         return out
@@ -201,6 +232,7 @@ class DeezerProvider(ServiceProvider):
         out: List[str] = []
         try:
             tracks = self.t.deezer.get_album_tracks(album_id)
+            track_dicts = []
             for tr in tracks:
                 url = f"{self.t.base_url}/stream/deezer/{tr.id}"
                 title = f"{tr.artist} — {tr.title}" if tr.artist else tr.title
@@ -209,11 +241,19 @@ class DeezerProvider(ServiceProvider):
                     parent_id,
                     title,
                     url,
-                    mime="audio/flac",
+                    mime=self._mime(),
                     artist=tr.artist,
                     duration=tr.duration,
                     album=tr.album,
                 ))
+                track_dicts.append({
+                    "oid": f"deezer:tr:{tr.id}", "title": title, "url": url,
+                    "mime": self._mime(), "artist": tr.artist or "",
+                    "duration": tr.duration or 0, "album": tr.album or "",
+                })
+            if track_dicts:
+                self.t.set_current_playlist(
+                    "deezer", (tracks[0].album if tracks else "") or f"Альбом {album_id}", track_dicts)
         except Exception as e:
             log.warning("album contents %s: %s", album_id, e)
         return out

@@ -165,6 +165,7 @@ class AknigaProvider(ServiceProvider):
                 "oid": oid, "title": book.title, "url": url,
                 "mime": "audio/mpeg", "artist": artist or "",
                 "duration": dur or 0, "album": album or "",
+                "page_url": book.page_url or f"https://akniga.org/{slug}", "slug": slug,
             })
             if track_dicts:
                 self.t.set_current_playlist("akniga", book.title, track_dicts)
@@ -189,6 +190,7 @@ class AknigaProvider(ServiceProvider):
                 "oid": oid, "title": title, "url": url,
                 "mime": "audio/mpeg", "artist": artist or "",
                 "duration": ch.duration or 0, "album": album or "",
+                "page_url": book.page_url or f"https://akniga.org/{slug}", "slug": slug,
             })
         if track_dicts:
             self.t.set_current_playlist("akniga", book.title, track_dicts)

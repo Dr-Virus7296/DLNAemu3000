@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import requests
 
+from .deezer_cdn import STALL_WEIGHT, get_cdn_health, host_of
+
 log = logging.getLogger("dlna_emu.deezer")
+
+# Если CDN молчит дольше — считаем это обрывом (раньше было 180 с, трек «вис» на минуты)
+CDN_READ_TIMEOUT = 30
+# Сколько раз за один трек пробуем продолжить поток с другого CDN
+CDN_MAX_RESUMES = 4
+# Сколько «подвисаний» за один трек терпим, прежде чем переключиться на другой CDN на лету
+CDN_STALLS_SWITCH = 3
 
 GW = "https://www.deezer.com/ajax/gw-light.php"
 API = "https://api.deezer.com"
@@ -53,9 +63,24 @@ class DzPlaylist:
 
 
 class DeezerClient:
-    def __init__(self, arl: str, quality: str = "mp3_128", cache_sec: int = 300):
+    def __init__(
+        self,
+        arl: str,
+        quality: str = "mp3_128",
+        cache_sec: int = 300,
+        unavailable_path: Optional[str] = None,
+        unavailable_ttl_sec: int = 7 * 24 * 3600,
+    ):
         self.arl = (arl or "").strip()
-        self.quality = "auto"
+        # "auto" | "flac" | "mp3_320" | "mp3_128" — из config.yaml
+        q = (quality or "auto").strip().lower()
+        if q in ("mp3", "320"):
+            q = "mp3_320"
+        elif q in ("128",):
+            q = "mp3_128"
+        elif q in ("hires", "lossless", "hq"):
+            q = "flac"
+        self.quality = q if q in ("auto", "flac", "mp3_320", "mp3_128") else "auto"
         self.cache_sec = cache_sec
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9"})
@@ -65,7 +90,13 @@ class DeezerClient:
         self._user_id: Optional[str] = None
         self._user_name: Optional[str] = None
         self._playlists_cache: Tuple[float, List[DzPlaylist]] = (0.0, [])
+        self._explore_cache: Tuple[float, List[DzPlaylist]] = (0.0, [])
+        self._explore_lock = threading.Lock()
         self._tracks_cache: Dict[str, Tuple[float, List[DzTrack]]] = {}
+
+        # Возможности аккаунта (из USER.OPTIONS после login)
+        self._can_flac = True
+        self._can_320 = True
 
         # Flow-кэш (отдельный список на каждый genre/mood)
         self._flow_cache: Dict[str, List] = {}
@@ -75,8 +106,12 @@ class DeezerClient:
         self.flow_ttl = FLOW_TTL
 
         # Чёрный список недоступных треков — заполняется при 2002/CDN fail
-        self._unavailable: set = set()
+        # tid -> timestamp (когда добавили); после unavailable_ttl_sec запись игнорируется
+        self._unavailable: Dict[str, float] = {}
+        self._unavailable_path = (unavailable_path or "").strip() or None
+        self._unavailable_ttl = max(0, int(unavailable_ttl_sec or 0))
         self._cdn_fails: Dict[str, int] = {}
+        self._load_unavailable()
 
     @property
     def enabled(self) -> bool:
@@ -119,6 +154,17 @@ class DeezerClient:
                 log.info("license_token OK (len=%d)", len(self._license_token))
             else:
                 log.warning("license_token missing in getUserData")
+            # права на качество (web + mobile) — чтобы не долбить FLAC на free
+            wq = opts.get("web_sound_quality") or {}
+            mq = opts.get("mobile_sound_quality") or {}
+            self._can_flac = bool(wq.get("lossless") or mq.get("lossless"))
+            self._can_320 = bool(
+                wq.get("high") or mq.get("high") or self._can_flac
+            )
+            log.info(
+                "Deezer quality caps: flac=%s mp3_320=%s (cfg=%s)",
+                self._can_flac, self._can_320, self.quality,
+            )
             if not self._api_token or not self._user_id or self._user_id == "0":
                 log.error("Deezer login failed — check ARL")
                 return False
@@ -208,6 +254,24 @@ class DeezerClient:
             album=((d.get("album") or {}).get("title") or ""),
         )
 
+    def _loved_fallback(self) -> list:
+        """Любимые треки через song.getFavoriteIds + song.getListData (если pageProfile ничего не отдал)."""
+        try:
+            ids = self._gw("song.getFavoriteIds", {"nb": 2000, "start": 0})
+            lst = (ids.get("results") or {}).get("data") or []
+            sng = [str(x.get("SNG_ID")) for x in lst if x.get("SNG_ID")]
+            if not sng:
+                return []
+            out: list = []
+            for i in range(0, len(sng), 200):
+                d = self._gw("song.getListData", {"sng_ids": sng[i:i + 200]})
+                out.extend((d.get("results") or {}).get("data") or [])
+            log.info("Deezer loved (fallback): %d", len(out))
+            return out
+        except Exception as e:
+            log.warning("loved fallback: %s", e)
+            return []
+
     def get_tracks(self, playlist_id: str) -> List[DzTrack]:
         if not self.ensure_login():
             return []
@@ -225,7 +289,11 @@ class DeezerClient:
                 )
                 results = data.get("results") or {}
                 tab = results.get("TAB") or {}
-                items = tab.get("data") or []
+                # раскладка ответа зависит от версии API: TAB.loved.data либо TAB.data
+                items = ((tab.get("loved") or {}).get("data") if isinstance(tab.get("loved"), dict) else None) \
+                    or tab.get("data") or (results.get("loved") or {}).get("data") or results.get("data") or []
+                if not items:
+                    items = self._loved_fallback()
             else:
                 data = self._gw(
                     "deezer.pagePlaylist",
@@ -296,14 +364,15 @@ class DeezerClient:
 
         if self._unavailable:
             before = len(tracks)
-            tracks = [t for t in tracks if t.id not in self._unavailable]
+            tracks = [t for t in tracks if not self._is_unavailable(t.id)]
             if before != len(tracks):
                 log.info(
                     "playlist %s: скрыто недоступных: %d",
                     playlist_id, before - len(tracks),
                 )
 
-        self._tracks_cache[playlist_id] = (now, tracks)
+        if tracks:                      # пустой ответ (сбой API) не кэшируем — иначе «пусто» держится 5 минут
+            self._tracks_cache[playlist_id] = (now, tracks)
         log.info("Deezer playlist %s tracks: %d", playlist_id, len(tracks))
         return tracks
 
@@ -376,7 +445,7 @@ class DeezerClient:
                 log.warning("search api: %s", e)
 
         if self._unavailable:
-            tracks = [t for t in tracks if t.id not in self._unavailable]
+            tracks = [t for t in tracks if not self._is_unavailable(t.id)]
         log.info("Deezer search %r: %d tracks", q, len(tracks))
         return tracks
 
@@ -564,6 +633,7 @@ class DeezerClient:
                     "release_date": it.get("release_date") or "",
                     "nb_tracks": int(it.get("nb_tracks") or 0),
                     "cover": it.get("cover_medium") or "",
+                    "record_type": (it.get("record_type") or "").lower(),
                 })
             if len(batch) < 100:
                 break
@@ -596,7 +666,7 @@ class DeezerClient:
         except Exception as e:
             log.warning("get_artist_top_tracks %s: %s", aid, e)
         if self._unavailable:
-            tracks = [t for t in tracks if t.id not in self._unavailable]
+            tracks = [t for t in tracks if not self._is_unavailable(t.id)]
         log.info("artist %s top tracks: %d", aid, len(tracks))
         return tracks
 
@@ -623,7 +693,7 @@ class DeezerClient:
         except Exception as e:
             log.warning("get_album_tracks %s: %s", aid, e)
         if self._unavailable:
-            tracks = [t for t in tracks if t.id not in self._unavailable]
+            tracks = [t for t in tracks if not self._is_unavailable(t.id)]
         log.info("album %s tracks: %d", aid, len(tracks))
         return tracks
 
@@ -946,6 +1016,24 @@ class DeezerClient:
     # ========================================================================
 
     def get_explore(self) -> List[DzPlaylist]:
+        # ~7 HTTP-запросов: кэшируем надолго, иначе каждая папка плейлиста открывается секунды
+        # и ресивер (таймаут ~5 с) показывает «No items found».
+        ttl = max(self.cache_sec, 1800)
+        ts, cached = self._explore_cache
+        if cached and time.time() - ts < ttl:
+            return cached
+        with self._explore_lock:
+            ts, cached = self._explore_cache
+            if cached and time.time() - ts < ttl:
+                return cached
+            out = self._get_explore_uncached()
+            if out:
+                self._explore_cache = (time.time(), out)
+            elif cached:
+                return cached
+            return out
+
+    def _get_explore_uncached(self) -> List[DzPlaylist]:
         if not self.ensure_login():
             return []
         out: List[DzPlaylist] = []
@@ -1034,31 +1122,93 @@ class DeezerClient:
             log.debug("song.getData: %s", e)
         return None
 
+    def _load_unavailable(self) -> None:
+        """Прочитать чёрный список с диска (если путь задан)."""
+        path = self._unavailable_path
+        if not path:
+            return
+        try:
+            import os
+            if not os.path.isfile(path):
+                return
+            now = time.time()
+            ttl = self._unavailable_ttl
+            loaded = 0
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    # формат: tid  или  tid<TAB>unix_ts
+                    parts = line.split()
+                    tid = parts[0]
+                    ts = float(parts[1]) if len(parts) > 1 else now
+                    if ttl and (now - ts) > ttl:
+                        continue
+                    self._unavailable[tid] = ts
+                    loaded += 1
+            if loaded:
+                log.info("Deezer unavailable: loaded %d ids from %s", loaded, path)
+        except Exception as e:
+            log.debug("load unavailable: %s", e)
+
+    def _is_unavailable(self, track_id: str) -> bool:
+        tid = str(track_id)
+        ts = self._unavailable.get(tid)
+        if ts is None:
+            return False
+        if self._unavailable_ttl and (time.time() - ts) > self._unavailable_ttl:
+            self._unavailable.pop(tid, None)
+            return False
+        return True
+
     def _add_unavailable(self, track_id: str) -> None:
         tid = str(track_id)
+        now = time.time()
         if tid in self._unavailable:
+            self._unavailable[tid] = now  # обновить ts
             return
-        self._unavailable.add(tid)
+        self._unavailable[tid] = now
+        path = self._unavailable_path
+        if not path:
+            return
         try:
-            with open("/opt/dlna-emu/unavailable.txt", "a", encoding="utf-8") as f:
-                f.write(tid + "\n")
+            import os
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{tid}\t{int(now)}\n")
         except Exception:
             pass
 
     def _media_formats(self) -> List[Tuple[str, str]]:
-        """Порядок форматов: preferred quality, затем запасные."""
+        """Порядок форматов: preferred quality + возможности аккаунта, затем запасные."""
         q = (getattr(self, "quality", None) or "auto").lower()
-        all_fmts = [
-            ("FLAC", "audio/flac"),
-            ("MP3_320", "audio/mpeg"),
-            ("MP3_128", "audio/mpeg"),
-        ]
+        can_flac = getattr(self, "_can_flac", True)
+        can_320 = getattr(self, "_can_320", True)
+
+        candidates: List[Tuple[str, str]] = []
+        if can_flac:
+            candidates.append(("FLAC", "audio/flac"))
+        if can_320:
+            candidates.append(("MP3_320", "audio/mpeg"))
+        candidates.append(("MP3_128", "audio/mpeg"))
+
+        if not candidates:
+            candidates = [("MP3_128", "audio/mpeg")]
+
         if q in ("mp3_128", "mp3_320", "flac"):
             want = QUALITY_MAP.get(q, "FLAC")
-            preferred = [(f, m) for f, m in all_fmts if f == want]
-            rest = [(f, m) for f, m in all_fmts if f != want]
-            return preferred + rest
-        return all_fmts
+            preferred = [(f, m) for f, m in candidates if f == want]
+            rest = [(f, m) for f, m in candidates if f != want]
+            # если preferred нет прав — просто rest (уже отфильтрованный)
+            return preferred + rest if preferred else rest
+        # auto: лучшее доступное первым
+        return candidates
+
+    def preferred_mime(self) -> str:
+        """Mime для DIDL (browse) — по конфигу/возможностям, без запроса трека."""
+        fmts = self._media_formats()
+        return fmts[0][1] if fmts else "audio/mpeg"
 
     def get_media_url(
         self,
@@ -1067,9 +1217,24 @@ class DeezerClient:
         formats: Optional[List[Tuple[str, str]]] = None,
         blacklist_on_fail: bool = True,
     ) -> Optional[Tuple[str, str, bool, str]]:
+        """Лучший (с учётом блокировок CDN) URL потока: (url, mime, needs_decrypt, tid)."""
+        info = self._get_sources(track_id, formats=formats, blacklist_on_fail=blacklist_on_fail)
+        if not info:
+            return None
+        urls, mime, tid = info
+        return get_cdn_health().order(urls)[0], mime, True, tid
+
+    def _get_sources(
+        self,
+        track_id: str,
+        *,
+        formats: Optional[List[Tuple[str, str]]] = None,
+        blacklist_on_fail: bool = True,
+    ) -> Optional[Tuple[List[str], str, str]]:
+        """Все CDN-источники трека: ([url, ...], mime, tid)."""
         if not self.ensure_login():
             return None
-        if str(track_id) in self._unavailable:
+        if self._is_unavailable(track_id):
             log.info("track %s — в чёрном списке, пропускаем", track_id)
             return None
 
@@ -1111,15 +1276,29 @@ class DeezerClient:
                     log.debug("get_url no media fmt=%s err=%s", fmt, errs)
                     continue
                 sources = media[0].get("sources") or []
-                if sources and sources[0].get("url"):
-                    log.info("track %s -> %s", track_id, fmt)
-                    return sources[0]["url"], mime, True, str(track_id)
+                urls = [
+                    sr["url"] for sr in sources
+                    if isinstance(sr, dict) and sr.get("url")
+                ]
+                if urls:
+                    log.info(
+                        "track %s -> %s (CDN: %s)", track_id, fmt,
+                        ", ".join(host_of(u) for u in urls),
+                    )
+                    return urls, mime, str(track_id)
             except Exception as e:
                 log.debug("get_url %s: %s", fmt, e)
 
         no_rights = any(
             isinstance(e, dict) and e.get("code") == 2002 for e in last_errs
         )
+        if no_rights:
+            # license мог протухнуть — сбросить кэш и дать шанс на следующем запросе
+            self._license_token = ""
+            self._license_ts = 0
+            log.warning(
+                "track %s: no sufficient rights (license refresh scheduled)", track_id,
+            )
         if blacklist_on_fail:
             if no_rights:
                 log.warning(
@@ -1133,103 +1312,240 @@ class DeezerClient:
             self._add_unavailable(track_id)
         return None
 
-    def _cdn_open(self, url: str, attempts: int = 4):
-        """Открыть CDN-URL с ретраями. Таймаут: connect 25с, read 180с."""
+    def _cdn_open(self, url: str, attempts: int = 2, range_from: int = 0):
+        """Открыть CDN-URL с ретраями. range_from>0 — докачка с этого байта.
+
+        Если хост не отвечает / отдаёт 5xx — это учитывается как обрыв CDN
+        (при частых обрывах хост блокируется). 403/404/410/416 — это протухшая
+        ссылка, а не вина CDN: не считаем.
+        """
+        host = host_of(url)
         r = None
-        last_err: Optional[BaseException] = None
+        host_fault = False
         for attempt in range(attempts):
+            headers = {"User-Agent": UA, "Accept": "*/*", "Connection": "close"}
+            if range_from > 0:
+                headers["Range"] = f"bytes={range_from}-"
             try:
                 r = self.session.get(
-                    url,
-                    stream=True,
-                    timeout=(25, 180),
-                    headers={
-                        "User-Agent": UA,
-                        "Accept": "*/*",
-                        "Connection": "close",
-                    },
+                    url, stream=True, timeout=(25, CDN_READ_TIMEOUT), headers=headers,
                 )
-                if r.status_code == 200:
-                    return r
                 code = r.status_code
-                log.warning("cdn HTTP %s (попытка %d/%d)", code, attempt + 1, attempts)
+                if code == 200 or (code == 206 and range_from > 0):
+                    return r
+                log.warning("cdn %s HTTP %s (попытка %d/%d)", host, code, attempt + 1, attempts)
                 try:
                     r.close()
                 except Exception:
                     pass
                 r = None
-                if code in (403, 404, 410):
-                    break  # ссылка протухла / нет прав — другой формат
+                if code in (403, 404, 410, 416):
+                    return None  # ссылка протухла / нет прав — другой формат
+                host_fault = True
             except Exception as e:
-                last_err = e
-                log.warning("cdn connect (попытка %d/%d): %s", attempt + 1, attempts, e)
+                host_fault = True
+                log.warning("cdn %s connect (попытка %d/%d): %s", host, attempt + 1, attempts, e)
                 time.sleep(0.4 * (attempt + 1))
-        if last_err and r is None:
-            log.debug("cdn give up: %s", last_err)
-        return r
+        if host_fault:
+            get_cdn_health().report_failure(host, "connect/HTTP")
+        return None
+
+    @staticmethod
+    def _raw_iter(resp, skip: int = 0):
+        """Сырые байты ответа; skip — отбросить первые N (если CDN проигнорировал Range)."""
+        for raw in resp.iter_content(chunk_size=8192):
+            if not raw:
+                continue
+            if skip:
+                if len(raw) <= skip:
+                    skip -= len(raw)
+                    continue
+                raw = raw[skip:]
+                skip = 0
+            yield raw
+
+    def _cdn_resume(self, tid: str, fmt: str, mime: str, urls: List[str],
+                    failed: set, offset: int, allow_failed: bool = True):
+        """Продолжить поток с байта offset на другом CDN. → (resp, итератор, host) | None.
+
+        allow_failed=False — не возвращаться на хосты из failed (плановое переключение
+        при подвисаниях: если лучшего источника нет, остаёмся на текущем).
+        """
+        cdn = get_cdn_health()
+
+        def _try(cands: List[str]):
+            for u in cands:
+                r = self._cdn_open(u, attempts=1, range_from=offset)
+                if r is None:
+                    failed.add(host_of(u))
+                    continue
+                skip = offset if r.status_code == 200 else 0
+                return r, self._raw_iter(r, skip), host_of(u)
+            return None
+
+        # 1) другие хосты из того же ответа get_url
+        res = _try([u for u in cdn.order(urls) if host_of(u) not in failed])
+        if res:
+            return res
+        # 2) свежие ссылки (новый get_url), снова сначала «чистые» хосты
+        info = self._get_sources(tid, formats=[(fmt, mime)], blacklist_on_fail=False)
+        if info:
+            fresh = cdn.order(info[0])
+            res = _try([u for u in fresh if host_of(u) not in failed])
+            if res:
+                return res
+            # 3) совсем крайний случай — повторить даже упавшие хосты
+            if allow_failed:
+                res = _try(fresh)
+                if res:
+                    return res
+        return None
 
     def open_stream(self, track_id: str):
-        """Открыть поток. При сбое CDN FLAC пробуем MP3_320 / MP3_128."""
-        if str(track_id) in self._unavailable:
+        """Открыть поток. При сбое CDN — другой источник, затем другой формат.
+
+        Если поток рвётся посреди трека, он дозапрашивается (Range) с другого CDN
+        и клиент получает непрерывный звук; хосты с частыми обрывами блокируются
+        (см. deezer_cdn.CdnHealth).
+        """
+        if self._is_unavailable(track_id):
             log.info("track %s — в чёрном списке, пропускаем", track_id)
             return None, None, None, False
 
+        cdn = get_cdn_health()
         formats = self._media_formats()
         last_tid = str(track_id)
         tried_fmt: List[str] = []
 
         for i, (fmt, mime) in enumerate(formats):
-            info = self.get_media_url(
+            info = self._get_sources(
                 track_id,
                 formats=[(fmt, mime)],
                 blacklist_on_fail=(i == len(formats) - 1),
             )
             if not info:
                 continue
-            url, mime, needs_decrypt, tid = info
+            urls, mime, tid = info
             last_tid = tid
             tried_fmt.append(fmt)
 
-            r = self._cdn_open(url, attempts=4)
+            r = None
+            first_url = ""
+            failed_hosts: set = set()
+            for url in cdn.order(urls):
+                r = self._cdn_open(url, attempts=2)
+                if r is not None:
+                    first_url = url
+                    break
+                failed_hosts.add(host_of(url))
+                log.warning("track %s: CDN %s недоступен fmt=%s — пробуем следующий источник",
+                            tid, host_of(url), fmt)
             if r is None:
-                log.warning(
-                    "track %s: CDN fail fmt=%s — пробуем другой формат", tid, fmt
-                )
+                log.warning("track %s: все CDN fail fmt=%s — пробуем другой формат", tid, fmt)
                 continue
 
             try:
                 cl_hdr = r.headers.get("Content-Length")
                 content_length = int(cl_hdr) if cl_hdr and cl_hdr.isdigit() else None
 
-                if not needs_decrypt:
-                    self._cdn_fails.pop(str(tid), None)
-                    return r, mime, content_length, True
-
                 key = self._blowfish_key(tid)
                 iv = bytes.fromhex("0001020304050607")
                 chunk_size = 2048
 
-                def gen(_r=r, _key=key, _iv=iv, _cs=chunk_size):
+                def gen(_r=r, _url=first_url, _key=key, _iv=iv, _cs=chunk_size,
+                        _fmt=fmt, _mime=mime, _urls=urls, _tid=tid,
+                        _total=content_length, _failed=failed_hosts):
                     try:
                         from Crypto.Cipher import Blowfish
                     except ImportError:
                         from Cryptodome.Cipher import Blowfish
+                    cur = _r
+                    cur_it = self._raw_iter(cur)
+                    cur_host = host_of(_url)
+                    stall_lim = cdn.stall_sec
+                    got_data = False    # первый кусок (ожидание ответа CDN) за «подвисание» не считаем
+                    stalls = 0
                     buf = b""
+                    sent = 0            # байт отдано клиенту (кратно _cs) = точка докачки
                     block_index = 0
+                    resumes = 0
                     try:
-                        for raw in _r.iter_content(chunk_size=8192):
-                            if not raw:
-                                continue
-                            buf += raw
-                            while len(buf) >= _cs:
-                                chunk = buf[:_cs]
-                                buf = buf[_cs:]
-                                if block_index % 3 == 0:
-                                    chunk = Blowfish.new(
-                                        _key, Blowfish.MODE_CBC, _iv
-                                    ).decrypt(chunk)
-                                block_index += 1
-                                yield chunk
+                        while True:
+                            try:
+                                while True:
+                                    t0 = time.monotonic()
+                                    try:
+                                        raw = next(cur_it)
+                                    except StopIteration:
+                                        break
+                                    # Меряем только ожидание данных от CDN (не запись клиенту),
+                                    # так что медленный ресивер подвисанием не считается.
+                                    wait = time.monotonic() - t0
+                                    if got_data and stall_lim and wait >= stall_lim:
+                                        stalls += 1
+                                        cdn.report_failure(cur_host, f"пауза {wait:.2f}с", STALL_WEIGHT)
+                                        if stalls >= CDN_STALLS_SWITCH:
+                                            nxt = self._cdn_resume(
+                                                _tid, _fmt, _mime, _urls,
+                                                set(_failed) | {cur_host}, sent,
+                                                allow_failed=False,
+                                            )
+                                            stalls = 0
+                                            if nxt is not None:
+                                                try:
+                                                    cur.close()
+                                                except Exception:
+                                                    pass
+                                                _failed.add(cur_host)
+                                                cur, cur_it, new_host = nxt
+                                                log.warning(
+                                                    "track %s: частые подвисания — переключаемся "
+                                                    "на %s с %d байта (вместо %s)",
+                                                    _tid, new_host, sent, cur_host)
+                                                cur_host = new_host
+                                                buf = b""
+                                                got_data = False
+                                                continue
+                                    got_data = True
+                                    buf += raw
+                                    while len(buf) >= _cs:
+                                        chunk = buf[:_cs]
+                                        buf = buf[_cs:]
+                                        if block_index % 3 == 0:
+                                            chunk = Blowfish.new(
+                                                _key, Blowfish.MODE_CBC, _iv
+                                            ).decrypt(chunk)
+                                        block_index += 1
+                                        sent += _cs
+                                        yield chunk
+                                if _total and sent + len(buf) < _total:
+                                    raise IOError(
+                                        f"поток оборвался: {sent + len(buf)}/{_total} байт"
+                                    )
+                                break  # трек дочитан
+                            except Exception as e:  # обрыв / таймаут / короткий ответ
+                                cdn.report_failure(cur_host, f"{type(e).__name__}: {e}")
+                                _failed.add(cur_host)
+                                try:
+                                    cur.close()
+                                except Exception:
+                                    pass
+                                buf = b""  # неполный блок перечитаем с границы sent
+                                resumes += 1
+                                nxt = (
+                                    self._cdn_resume(_tid, _fmt, _mime, _urls, _failed, sent)
+                                    if resumes <= CDN_MAX_RESUMES else None
+                                )
+                                if nxt is None:
+                                    log.error("track %s: поток оборван на %d байтах, докачать не удалось",
+                                              _tid, sent)
+                                    raise
+                                cur, cur_it, new_host = nxt
+                                log.warning("track %s: докачка с %d байта через %s (вместо %s)",
+                                            _tid, sent, new_host, cur_host)
+                                cur_host = new_host
+                                got_data = False
+                                stalls = 0
                         if buf:
                             if len(buf) == _cs and block_index % 3 == 0:
                                 buf = Blowfish.new(
@@ -1238,7 +1554,7 @@ class DeezerClient:
                             yield buf
                     finally:
                         try:
-                            _r.close()
+                            cur.close()
                         except Exception:
                             pass
 

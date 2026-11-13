@@ -382,6 +382,42 @@ class YandexMusicClient:
             self._artist_cache[aid] = (now, out)
         return out[:limit]
 
+    def get_artist_albums(self, artist_id: str, limit: int = 300) -> List[dict]:
+        """Все релизы исполнителя (/artists/{id}/direct-albums): [{id,title,year,nb_tracks,record_type}]."""
+        aid = str(artist_id or "").strip()
+        if not aid or not self.enabled:
+            return []
+        out: List[dict] = []
+        seen: set = set()
+        page = 0
+        while len(out) < limit and page < 12:
+            res = self._get(f"/artists/{aid}/direct-albums", {"page": page, "page-size": 50, "sort-by": "year"})
+            if not isinstance(res, dict):
+                break
+            batch = res.get("albums") or []
+            for al in batch:
+                if not isinstance(al, dict) or not al.get("id"):
+                    continue
+                alid = str(al["id"])
+                if alid in seen:
+                    continue
+                seen.add(alid)
+                rtype = str(al.get("type") or "").lower()
+                n = int(al.get("trackCount") or 0)
+                out.append({
+                    "id": alid,
+                    "title": al.get("title") or "",
+                    "year": str(al.get("year") or al.get("releaseDate") or "")[:4],
+                    "nb_tracks": n,
+                    "record_type": "single" if (rtype == "single" or (not rtype and n == 1)) else (rtype or "album"),
+                })
+            pager = res.get("pager") or {}
+            total = int(pager.get("total") or 0)
+            if len(batch) < 50 or (total and len(seen) >= total):
+                break
+            page += 1
+        return out
+
     def get_album_tracks(self, album_id: str) -> List[YaTrack]:
         aid = str(album_id or "").strip()
         if not aid or not self.enabled:
