@@ -15,7 +15,17 @@ PLAYER_BODY = r"""
 .npg-title{margin-top:20px;font-size:22px;font-weight:700;line-height:1.25;max-width:100%;overflow-wrap:anywhere}
 .npg-artist{margin-top:4px;font-size:15px;font-weight:600;opacity:.88;max-width:100%;overflow-wrap:anywhere}
 .npg-album{margin-top:2px;font-size:13px;color:var(--muted);max-width:100%;overflow-wrap:anywhere}
-.npg-find{margin-top:14px}
+.npg-find{margin-top:16px;width:100%;text-align:left}
+.fs-head{font-size:12px;color:var(--muted);margin-bottom:6px}
+.fs-box{position:relative}
+.fs-box input{width:100%;box-sizing:border-box;padding:9px 34px 9px 12px}
+.fs-st{position:absolute;right:11px;top:50%;transform:translateY(-50%);font-size:12px;color:var(--muted)}
+.fs-list{margin-top:6px;max-height:300px;overflow:auto;border-radius:10px}
+.fs-row{display:flex;align-items:center;gap:8px;padding:7px 4px 7px 2px;border-bottom:1px solid var(--line);font-size:13.5px}
+.fs-row .fn{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.3}
+.fs-row .fn small{display:block;color:var(--muted);font-size:12px}
+.fs-row button{flex:none}
+.fs-msg{padding:8px 4px;font-size:12.5px;color:var(--muted)}
 .npg-usb{margin-top:14px;padding:6px 14px;border-radius:8px;background:var(--card2);border:1px solid var(--line2);font-size:13px;opacity:.9}
 .npg-badge{margin-top:12px;padding:4px 12px;border-radius:8px;background:var(--card2);border:1px solid var(--line2);
   font-family:var(--mono);font-size:11.5px;letter-spacing:.05em}
@@ -96,7 +106,11 @@ PLAYER_BODY = r"""
 .qi.busy{opacity:.55;pointer-events:none}
 .qi.cur .qn{color:var(--text)}
 .qi .qx{width:18px;flex:none;text-align:center;font-size:11px;color:var(--muted);font-family:var(--mono)}
-.qhead{padding:10px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
+.qhead{padding:10px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center}
+.qhead .qht{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qhead .qbtn{flex:none;font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer}
+.qhead .qbtn:hover{background:var(--card2)}
+.qi.dir{cursor:pointer}.qi.dir:hover{background:var(--card2)}.qi.dir .qn{font-weight:500}
 .ab{padding:10px 22px}
 .ab div{display:flex;justify-content:space-between;gap:18px;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
 .ab div span:first-child{color:var(--muted);flex:none}
@@ -151,7 +165,9 @@ PLAYER_BODY = r"""
     </div>
     <div class="npg-dev" id="npg-dev"></div>
     <div class="npg-find" id="npg-find" style="display:none">
-      <a class="btn small ghost" id="npg-find-a" href="/search?pick=1" title="Открыть поиск с этим названием: останется выбрать площадку">&#128269; Найти текущий трек</a>
+      <div class="fs-head" id="fs-head">&#128269; Поиск</div>
+      <div class="fs-box"><input id="fs-q" type="search" placeholder="Исполнитель или трек" autocomplete="off" enterkeyhint="search"><span class="fs-st" id="fs-st"></span></div>
+      <div class="fs-list" id="fs-list"></div>
     </div>
     <div class="npg-usb" id="npg-usb" style="display:none" title="Эмулятор подменил поток стриминга файлом с USB-накопителя">&#128190; Играет с USB &middot; трек уже скачан</div>
     <div class="npg-dl" id="npg-dl" style="display:none">
@@ -178,7 +194,7 @@ PLAYER_BODY = r"""
         </span>
       </div>
     </div>
-    <div class="npg-panel" id="p-queue"><div class="qhead" id="qhead"></div><div class="qlist" id="qlist"></div></div>
+    <div class="npg-panel" id="p-queue"><div class="qhead"><span class="qht" id="qhead"></span><button type="button" class="qbtn" id="qbrowse" hidden title="Выйти за пределы папки: выбрать трек из другой папки">📁 Папки</button><button type="button" class="qbtn" id="qback" hidden>↩ К очереди</button></div><div class="qlist" id="qlist"></div></div>
     <div class="npg-panel" id="p-rhist"><div class="qhead" id="rhead"></div><div class="qlist" id="rlist"></div></div>
     <div class="npg-panel" id="p-rstn"><div class="qhead" id="rshead"></div><div class="qlist" id="rslist"></div></div>
     <div class="npg-panel" id="p-about"><div class="ab" id="about"></div></div>
@@ -417,12 +433,15 @@ function scrollToLine(i,instant){
 }
 
 /* ---------------- очередь / о музыке ---------------- */
-function loadQueue(){
-  if(!S.host){$('qhead').textContent='';$('qlist').innerHTML='';return;}
+function loadQueue(force){
+  if(S.qmode==='browse'&&!force)return;           /* пользователь листает папки — не перерисовывать */
+  S.qmode='queue';$('qback').hidden=true;
+  if(!S.host){$('qhead').textContent='';$('qlist').innerHTML='';$('qbrowse').hidden=true;return;}
   fetch('/api/queue?host='+enc(S.host),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
-    var box=$('qlist');box.innerHTML='';
+    var box=$('qlist');box.innerHTML='';var curRow=null;
     if(!j||!j.ok||!j.items||!j.items.length){
-      $('qhead').textContent=(j&&j.reason)||'Очередь недоступна для этого источника';return;}
+      $('qhead').textContent=(j&&j.reason)||'Очередь недоступна для этого источника';$('qbrowse').hidden=true;return;}
+    S.qdir=j.browse||'';$('qbrowse').hidden=!S.qdir;
     $('qhead').textContent=(j.title?j.title+' \u00b7 ':'')+(j.total&&j.index>=0?'трек '+(j.index+1)+' из '+j.total:'в списке: '+j.items.length);
     j.items.forEach(function(it){
       var row=document.createElement('div');row.className='qi'+(it.current?' cur':'')+(it.playable&&!it.current?' pl':'');
@@ -437,8 +456,35 @@ function loadQueue(){
       tx.appendChild(n);tx.appendChild(s);row.appendChild(im);row.appendChild(tx);
       if(it.duration){var d=document.createElement('div');d.className='qd';d.textContent=fmt(it.duration);row.appendChild(d);}
       box.appendChild(row);
+      if(it.current)curRow=row;
     });
+    /* список целиком (с первого трека папки) — при смене трека прокручиваем к играющему */
+    var ck=(j.title||'')+'|'+(j.index);
+    if(curRow&&S.qcur!==ck){S.qcur=ck;box.scrollTop=Math.max(0,curRow.offsetTop-box.clientHeight/2+curRow.offsetHeight/2);}
   }).catch(function(){});
+}
+function loadBrowse(dir){
+  S.qmode='browse';$('qback').hidden=false;$('qbrowse').hidden=true;
+  fetch('/api/queue/browse?host='+enc(S.host||'')+'&dir='+enc(dir||''),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    var box=$('qlist');box.innerHTML='';
+    if(!j||!j.ok){$('qhead').textContent=(j&&j.reason)||'Папка недоступна';return;}
+    $('qhead').textContent='\uD83D\uDCC1 '+(j.title||'');
+    function dirRow(label,d){
+      var row=document.createElement('div');row.className='qi dir';row.onclick=function(){loadBrowse(d);};
+      var nx=document.createElement('div');nx.className='qx';row.appendChild(nx);
+      var tx=document.createElement('div');tx.className='qt';var n=document.createElement('div');n.className='qn';n.textContent=label;
+      tx.appendChild(n);row.appendChild(tx);box.appendChild(row);}
+    if(j.parent!==null&&j.parent!==undefined)dirRow('\u2B06 \u2026 выше',j.parent);
+    (j.dirs||[]).forEach(function(d){dirRow('\uD83D\uDCC1 '+d.title,d.dir);});
+    (j.files||[]).forEach(function(f){
+      var it={title:f.title,key:f.key,playable:true};
+      var row=document.createElement('div');row.className='qi pl';row.onclick=function(){playQueueItem(it,row);};
+      var nx=document.createElement('div');nx.className='qx';row.appendChild(nx);
+      var tx=document.createElement('div');tx.className='qt';var n=document.createElement('div');n.className='qn';n.textContent=f.title;
+      tx.appendChild(n);row.appendChild(tx);box.appendChild(row);});
+    if(!(j.dirs||[]).length&&!(j.files||[]).length)$('qhead').textContent+=' \u00b7 пусто';
+    box.scrollTop=0;
+  }).catch(function(){$('qhead').textContent='\u26a0 нет связи с сервером';});
 }
 function playQueueItem(it,row){
   if(!it.key||row.classList.contains('busy'))return;
@@ -446,10 +492,12 @@ function playQueueItem(it,row){
   fetch('/api/queue/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:'key='+enc(it.key)+'&host='+enc(S.host||'')}).then(function(r){return r.json();}).then(function(j){
     row.classList.remove('busy');
-    if(j&&j.ok){setTimeout(loadQueue,2500);setTimeout(loadQueue,7000);}
+    if(j&&j.ok){S.qmode='queue';$('qback').hidden=true;setTimeout(loadQueue,2500);setTimeout(loadQueue,7000);}
     else{hd.textContent='\u26a0 '+((j&&j.error)||'не удалось запустить');setTimeout(function(){hd.textContent=old;},6000);}
   }).catch(function(){row.classList.remove('busy');hd.textContent='\u26a0 нет связи с сервером';});
 }
+$('qbrowse').onclick=function(){loadBrowse(S.qdir||'');};
+$('qback').onclick=function(){loadQueue(true);};
 /* ---------------- радио: история эфира и станции ---------------- */
 function findLink(q){
   var a=document.createElement('a');a.className='btn small ghost';a.textContent='\uD83D\uDD0D Найти';
@@ -609,7 +657,6 @@ function updDl(){
   var off=!DL.enabled,tip=off?'Укажите папку в Настройки → Загрузки':'';
   ['npg-dl-what','npg-dl-fmt','npg-dl-track'].forEach(function(id){var e=$(id);e.disabled=off;e.title=off?tip:(id==='npg-dl-fmt'?'Формат':(id==='npg-dl-what'?'Что скачать':''));});
 }
-/* радио: кнопка «Найти текущий трек» → страница поиска с уже вписанным названием */
 /* заголовок страницы: «Сейчас играет — <что именно>» */
 var SRC_NAMES={deezer:'Deezer',yandex:'Яндекс.Музыка',kion:'КИОН Музыка',zvuk:'Звук',drivemusic:'DriveMusic',
   promodj:'PromoDJ',zaycev:'Zaycev.net',akniga:'akniga.org',usb:'USB',net:'Сетевая папка',local:'Локальные файлы',
@@ -624,22 +671,56 @@ function updHead(){
   }
   if(what!==S.headWhat){S.headWhat=what;h.textContent='Сейчас играет'+(what?' \u2014 '+what:'');}
 }
+/* мини-поиск: не для радио; ищет только на площадке, откуда играет текущий трек
+   (для трека, подменённого файлом с USB, — на его родной площадке); ▶ запускает найденное на ресивере */
+var FIND_SITES={deezer:1,drivemusic:1,yandex:1,kion:1,zvuk:1,zaycev:1};
+var FS={site:'',t:0,seq:0};
 function updFind(){
-  var box=$('npg-find'),a=$('npg-find-a');if(!box||!a)return;
+  var box=$('npg-find');if(!box)return;
   var cl=S.cl,np=S.np||{};
-  var radio=!!((cl&&cl.service==='radio')||np.stream);
-  var q='';
-  if(radio){
-    q=(cl&&cl.service==='radio'&&cl.track)?String(cl.track):'';
-    if(!q){q=[np.artist,np.title].filter(Boolean).join(' - ');}
-    q=q.replace(/\s+/g,' ').trim();
-  }
-  if(!q||q==='\u2014'){box.style.display='none';return;}
-  /* для поиска «Исполнитель - Название» → «Исполнитель Название» */
-  var sq=q.replace(/\s+[-\u2013\u2014]\s+/g,' ');
-  a.href='/search?pick=1&q='+encodeURIComponent(sq);
+  var site=(cl&&cl.service)||'';
+  if(!site||site==='radio'||np.stream||!FIND_SITES[site]){box.style.display='none';return;}
   box.style.display='';
+  if(FS.site!==site){
+    FS.site=site;$('fs-q').value='';$('fs-list').innerHTML='';$('fs-st').textContent='';
+    $('fs-head').textContent='\uD83D\uDD0D Поиск на площадке: '+(SRC_NAMES[site]||site);
+  }
 }
+function fsMsg(t){var l=$('fs-list');l.innerHTML='';var d=document.createElement('div');d.className='fs-msg';d.textContent=t;l.appendChild(d);}
+function fsRun(){
+  var q=$('fs-q').value.trim(),site=FS.site;
+  if(q.length<2){$('fs-list').innerHTML='';$('fs-st').textContent='';return;}
+  var my=++FS.seq;$('fs-st').textContent='\u2026';
+  fetch('/api/search/tracks?site='+enc(site)+'&q='+enc(q),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    if(my!==FS.seq)return;$('fs-st').textContent='';
+    if(!j||!j.ok){fsMsg((j&&j.error)||'Ошибка поиска');return;}
+    var l=$('fs-list');l.innerHTML='';
+    if(!j.tracks.length){fsMsg('Ничего не найдено');return;}
+    j.tracks.forEach(function(t){
+      var row=document.createElement('div');row.className='fs-row';
+      var n=document.createElement('div');n.className='fn';n.textContent=t.title;
+      if(t.artist||t.album){var sm=document.createElement('small');sm.textContent=[t.artist,t.album].filter(Boolean).join(' \u00b7 ');n.appendChild(sm);}
+      var b=document.createElement('button');b.type='button';b.className='small acc';b.textContent='\u25b6';b.title='Играть на ресивере';
+      b.onclick=function(){fsPlay(t,b);};
+      row.appendChild(n);row.appendChild(b);l.appendChild(row);
+    });
+  }).catch(function(){if(my===FS.seq){$('fs-st').textContent='';fsMsg('Нет связи с сервером');}});
+}
+function fsPlay(t,btn){
+  if(btn.disabled)return;btn.disabled=true;var old=btn.textContent;btn.textContent='\u2026';
+  var f={site:FS.site,type:'track',track_id:t.id,title:(t.artist?t.artist+' \u2014 ':'')+t.title,artist:t.artist,
+    duration:t.duration||0,query:$('fs-q').value.trim(),page_url:t.page_url||'',album:t.album||'',name:t.title,album_id:t.album_id||''};
+  var body=Object.keys(f).map(function(k){return enc(k)+'='+enc(f[k]);}).join('&');
+  fetch('/search/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
+    .then(function(r){return r.json();}).then(function(j){
+      btn.disabled=false;
+      if(j&&j.ok){btn.textContent='\u2713';setTimeout(function(){btn.textContent=old;},2500);setTimeout(pollSrv,1500);}
+      else{btn.textContent=old;$('fs-st').textContent='\u26a0';$('fs-st').title=(j&&j.error)||'не удалось запустить';fsMsg('\u26a0 '+((j&&j.error)||'не удалось запустить'));}
+    }).catch(function(){btn.disabled=false;btn.textContent=old;fsMsg('\u26a0 нет связи с сервером');});
+}
+(function(){var q=$('fs-q');if(!q)return;
+  q.addEventListener('input',function(){clearTimeout(FS.t);FS.t=setTimeout(fsRun,450);});
+  q.addEventListener('keydown',function(e){if(e.key==='Enter'){clearTimeout(FS.t);fsRun();}});})();
 function dlGo(){
   var cl=S.cl,np=S.np||{};if(!cl||!window.rxDownload)return;
   var kind=($('npg-dl-what')||{}).value||'track';

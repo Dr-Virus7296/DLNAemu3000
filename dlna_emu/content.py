@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
+import hashlib
 import html
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -42,6 +44,41 @@ from .providers import (
     AknigaProvider, YandexProvider, ZvukProvider, KionProvider, PromoDjProvider,
     ZaycevProvider, NetStorageProvider,
 )
+
+class _PermLock:
+    """RLock, который при каждом (внешнем) входе вызывает check() — проверку прав на файлы «Текущего плейлиста».
+
+    Любое обращение к спискам (чтение, запись, очистка, просмотр) идёт под этим замком,
+    поэтому права проверяются при каждом обращении без правки каждого метода.
+    """
+
+    def __init__(self, check):
+        self._lock = threading.RLock()
+        self._check = check
+        self._tl = threading.local()
+
+    def __enter__(self):
+        self._lock.acquire()
+        depth = getattr(self._tl, "depth", 0)
+        self._tl.depth = depth + 1
+        if depth == 0:                       # вложенные входы того же потока не перепроверяем
+            try:
+                self._check()
+            except Exception as e:   # noqa: BLE001 — проверка прав не должна ломать работу
+                log.debug("проверка прав: %s", e)
+        return self
+
+    def __exit__(self, *exc):
+        self._tl.depth = max(0, getattr(self._tl, "depth", 1) - 1)
+        self._lock.release()
+        return False
+
+    def acquire(self, *a, **k):
+        return self._lock.acquire(*a, **k)
+
+    def release(self):
+        self._lock.release()
+
 
 class ContentTree:
     def __init__(
@@ -133,11 +170,15 @@ class ContentTree:
         # folder: {id, title, tracks: [...], start_index, updated}
         # Максимум CURRENT_FOLDERS_LIMIT папок на площадку; треков в папке — без лимита.
         self._current: Dict[str, list] = {}
-        self._current_lock = threading.RLock()
+        self._current_lock = _PermLock(self._check_current_perms)
         self._request_tls = threading.local()  # client_ip per request
         # Последний просмотренный список треков (только RAM) — чтобы при play
         # сохранить подборку. Browse НЕ пишет на диск и НЕ меняет UpdateID.
         self._last_browsed: Dict[str, dict] = {}
+        # Несколько последних просмотренных списков с известным контейнером-источником (src): ресивер при запуске
+        # трека любит листать соседние папки, и «последний» список уже не тот, из которого играют —
+        # по этой истории «Последние плейлисты» всё равно находят нужный плейлист.
+        self._browsed_hist: Dict[str, list] = {}
         # Списки, которые веб-панель листала «глазами ресивера» (readonly) или запустила на ресивере:
         # key (service@ip) -> [{title, tracks}, ...] (новые первыми, не больше WEB_LISTS_KEEP).
         # Нужны, чтобы «Далее» и поиск page_url работали, даже если ресивер сам папку не открывал
@@ -182,13 +223,31 @@ class ContentTree:
         self.current_skip_artist_repeats: int = 6       # >= N треков одного исполнителя → не сохранять (0 = выкл.)
         self.current_skip_same_album: bool = True       # у всех треков один ALBUM → не сохранять
         self._skip_logged: set = set()
+        # «Последние плейлисты»: key (service@ip) -> [{id, title, src, count, updated}].
+        # Хранится ссылка на исходный контейнер (src), а не треки: при входе список каждый раз
+        # заново запрашивается у стриминга и не сокращается — виден актуальный состав.
+        self._recent: Dict[str, list] = {}
+        self._recent_lock = _PermLock(self._check_current_perms)
+        self.recent_max_folders: int = self.RECENT_DEFAULT
+        self._recent_path = os.path.join(self._current_dir, "recent_playlists.json")
         self._check_current_dir_writable()
+        self._fix_current_perms()
+        try:
+            self._load_recent()
+        except Exception as e:
+            log.warning("load recent_playlists failed: %s", e)
         try:
             self._load_current_playlists()
         except Exception as e:
             log.warning("load current_playlists failed: %s", e)
 
     CURRENT_FOLDERS_LIMIT = 100
+    RECENT_DEFAULT = 10      # сколько последних плейлистов помнить по умолчанию
+    RECENT_LIMIT = 50        # максимум в настройках
+    # стриминги, у которых есть вкладка «Последние плейлисты»
+    RECENT_SERVICES = ("deezer", "drivemusic", "akniga", "yandex", "kion", "zvuk",
+                       "promodj", "zaycev")
+    RECENT_TITLE = "🕘 Последние плейлисты"
 
     _FALLBACK_TITLE_RE = re.compile(r"^Плейлист(?:\s+\d+)?$")
     SAME_PLAYLIST_JACCARD = 0.8   # доля общих треков, при которой это один плейлист
@@ -471,15 +530,105 @@ class ContentTree:
             except OSError as e:
                 log.warning("remove legacy %s: %s", old, e)
 
-    @staticmethod
-    def _write_json_file(path: str, data) -> None:
+    # Права, которые эмулятор требует на файлах «Текущего плейлиста» (current_*.json, recent_playlists.json).
+    # С 666 (без бита x) текущий плейлист переставал работать — теперь всегда 777.
+    CURRENT_FILE_MODE = 0o777
+    _perm_warned: set = set()
+    _perm_nochmod: set = set()     # ФС, где chmod не действует — больше не пробуем
+
+    @classmethod
+    def _ensure_mode(cls, path: str) -> bool:
+        """Проверить права файла и, если они не 777, поставить 777.
+
+        Если chmod запрещён (файл создан другим пользователем), но папка доступна на запись —
+        пересоздаём файл через временную копию: новый файл принадлежит нам, и chmod проходит.
+        На ФС без chmod (FAT/NTFS/exFAT) права не меняются — предупреждаем один раз и не спамим.
+        """
+        want = cls.CURRENT_FILE_MODE
+        try:
+            cur = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            return False
+        if cur == want:
+            return True
+        try:
+            os.chmod(path, want)
+        except PermissionError:
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read()
+                tmp = path + ".perm.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(raw)
+                os.chmod(tmp, want)
+                os.replace(tmp, path)
+            except OSError as e:
+                if path not in cls._perm_warned:
+                    cls._perm_warned.add(path)
+                    log.warning("права %s: %o, поставить %o не удалось (%s)", path, cur, want, e)
+                return False
+        except OSError as e:
+            if path not in cls._perm_warned:
+                cls._perm_warned.add(path)
+                log.warning("права %s: %o, поставить %o не удалось (%s)", path, cur, want, e)
+            return False
+        try:
+            now = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            return False
+        if now != want:
+            if path not in cls._perm_warned:
+                cls._perm_warned.add(path)
+                log.info("права %s остаются %o: файловая система не поддерживает chmod", path, now)
+            cls._perm_nochmod.add(path)
+            return False
+        log.info("права %s: %o → %o", os.path.basename(path), cur, want)
+        return True
+
+    def _check_current_perms(self) -> None:
+        """Быстрая проверка (несколько stat) файлов текущих плейлистов, о которых эмулятор знает.
+
+        Вызывается при каждом обращении к «Текущему плейлисту» и к истории.
+        """
+        cdir = getattr(self, "_current_dir", None)
+        if not cdir:
+            return
+        paths = [getattr(self, "_recent_path", None)]
+        try:
+            paths += [self._current_file(k) for k in list((getattr(self, "_current", None) or {}).keys())]
+        except Exception:   # noqa: BLE001
+            pass
+        for path in paths:
+            if path and path not in self._perm_nochmod:
+                self._ensure_mode(path)
+
+    def _fix_current_perms(self) -> int:
+        """Пройти по файлам «Текущего плейлиста» и привести права к 777. Возвращает число исправленных."""
+        fixed = 0
+        try:
+            names = os.listdir(self._current_dir)
+        except OSError:
+            return 0
+        for n in names:
+            if (n.startswith("current_") and n.endswith(".json")) or n == "recent_playlists.json":
+                path = os.path.join(self._current_dir, n)
+                try:
+                    before = stat.S_IMODE(os.stat(path).st_mode)
+                except OSError:
+                    continue
+                if before != self.CURRENT_FILE_MODE and self._ensure_mode(path):
+                    fixed += 1
+        return fixed
+
+    @classmethod
+    def _write_json_file(cls, path: str, data) -> None:
         """Записать JSON надёжно.
 
         Сначала временный файл + os.replace: не остаётся обрезанного файла при сбое
         питания, и запись проходит даже если сам файл «чужой» (создан другим
         пользователем, права 644), лишь бы папка была доступна на запись.
-        Новому файлу ставим права 666 (на ФС без chmod — USB NTFS/FAT — это просто
-        игнорируется). Запасной вариант — запись «на месте».
+        Новому файлу ставим права 777 и после замены проверяем их (на ФС без chmod —
+        USB NTFS/FAT — это просто игнорируется). Запасной вариант — запись «на месте».
         """
         payload = json.dumps(data, ensure_ascii=False, indent=0)
         tmp = path + ".tmp"
@@ -487,10 +636,11 @@ class ContentTree:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
             try:
-                os.chmod(tmp, 0o666)
+                os.chmod(tmp, cls.CURRENT_FILE_MODE)
             except OSError:
                 pass
             os.replace(tmp, path)
+            cls._ensure_mode(path)
             return
         except OSError:
             try:
@@ -499,6 +649,7 @@ class ContentTree:
                 pass
         with open(path, "w", encoding="utf-8") as f:
             f.write(payload)
+        cls._ensure_mode(path)
 
     def _check_current_dir_writable(self) -> None:
         """При старте сразу сказать в логе, если историю «Текущий плейлист» некуда писать."""
@@ -600,13 +751,16 @@ class ContentTree:
             return []
         return list(e[1])
 
-    def _remember_web_list(self, key: str, title: str, tracks: List[dict]) -> None:
+    def _remember_web_list(self, key: str, title: str, tracks: List[dict], src: str = "") -> None:
         """Запомнить список из веб-панели (только RAM). Дубликат по составу заменяем, новые — первыми."""
         oids = [t.get("oid") for t in tracks]
         with self._current_lock:
             lst = [e for e in (self._web_browsed.get(key) or [])
                    if [t.get("oid") for t in e.get("tracks") or []] != oids]
-            lst.insert(0, {"title": title or "Плейлист", "tracks": tracks})
+            entry = {"title": title or "Плейлист", "tracks": tracks}
+            if src:
+                entry["src"] = src
+            lst.insert(0, entry)
             self._web_browsed[key] = lst[: self.WEB_LISTS_KEEP]
 
     def remember_web_list(self, service: str, title: str, tracks: List[dict], client_ip: str = "") -> None:
@@ -615,7 +769,17 @@ class ContentTree:
         if not service or not tracks or service == "radio":
             return
         try:
-            self._remember_web_list(self._current_key(service, client_ip or ""), title, list(tracks))
+            key = self._current_key(service, client_ip or "")
+            oids = [t.get("oid") for t in tracks]
+            known = None
+            with self._current_lock:
+                for e in (self._web_browsed.get(key) or []):
+                    if e.get("src") and [t.get("oid") for t in e.get("tracks") or []] == oids:
+                        known = e
+                        break
+            self._remember_web_list(key, title, list(tracks))
+            if known is not None:       # список открыт как плейлист → «Последние плейлисты»
+                self._remember_recent(key, known.get("title") or title, known["src"], list(tracks))
         except Exception as e:   # noqa: BLE001
             log.debug("remember_web_list: %s", e)
 
@@ -630,14 +794,20 @@ class ContentTree:
             return
         try:
             key = self._current_key(service)
+            src = getattr(self._request_tls, "src_oid", "") or ""
             if self._is_readonly():
-                self._remember_web_list(key, title, tracks)
+                self._remember_web_list(key, title, tracks, src)
                 return
             with self._current_lock:
                 self._last_browsed[key] = {
                     "title": title or "Плейлист",
                     "tracks": tracks,
+                    "src": src,
                 }
+                if src and self._recent_src_ok(src):
+                    hist = [e for e in (self._browsed_hist.get(key) or []) if e.get("src") != src]
+                    hist.insert(0, {"title": title or "Плейлист", "tracks": tracks, "src": src})
+                    self._browsed_hist[key] = hist[:8]
         except Exception as e:
             log.debug("set_current_playlist (browse cache): %s", e)
 
@@ -823,11 +993,15 @@ class ContentTree:
         with self._current_lock:
             browsed = self._last_browsed.get(key) or self._last_browsed.get(service)
             if not browsed:
+                self._recent_from_history(key, service, track_oid)
                 return
             tracks = browsed.get("tracks") or []
             if not any(t.get("oid") == track_oid for t in tracks):
+                self._recent_from_history(key, service, track_oid)
                 return
             title = browsed.get("title") or "Плейлист"
+            src = browsed.get("src") or ""
+            self._remember_recent(key, title, src, tracks)
             fid = self._folder_id(title, tracks)
             folders = list(self._current.get(key) or [])
             # найти start_index
@@ -888,6 +1062,14 @@ class ContentTree:
                 if m.get("snap_start") is not None:
                     entry["snap_start"] = m["snap_start"]
                     break
+            # откуда список взят (для «Последних плейлистов»)
+            if src:
+                entry["src"] = src
+            else:
+                for m in matches:
+                    if m.get("src"):
+                        entry["src"] = m["src"]
+                        break
             folders = [entry] + [f for f in folders if not any(f is m for m in matches)]
             for dropped in folders[self.current_max_folders:]:
                 self._forget_folder_state(key, dropped.get("id") or "")
@@ -1016,6 +1198,8 @@ class ContentTree:
                                 need_save = True
                             break
                     new_fid = folder.get("id") or ""
+                    if folder.get("src"):
+                        self._remember_recent(key, folder.get("title") or "", folder["src"], tracks)
                     prev_fid = self._playing_fid.get(key)
                     # включили другой плейлист — прежние папки больше не держим замороженными
                     # (в т.ч. после перезапуска, когда _playing_fid пуст): список подрежется
@@ -1099,6 +1283,7 @@ class ContentTree:
         Ориентир — поле updated (время последнего play через advance_current).
         max_idle_days <= 0 — ничего не делать. Возвращает число удалённых папок.
         """
+        self._fix_current_perms()    # заодно — проверка прав на файлы текущих плейлистов
         try:
             days = float(max_idle_days)
         except (TypeError, ValueError):
@@ -1439,6 +1624,7 @@ class ContentTree:
           {service}:current           → список папок
           {service}:current:{fid}     → треки папки (с текущей позиции)
         """
+        self._check_current_perms()
         prefix = f"{service}:current"
         ek = self._svc_key(service)   # ключ хранения (с учётом аккаунта)
         if object_id == prefix:
@@ -1505,6 +1691,221 @@ class ContentTree:
                 ))
             return out
         return []
+
+    # ---------- «Последние плейлисты» ----------
+    #
+    # В отличие от «Текущего плейлиста» (хранит треки и подрезает прослушанное), здесь хранится
+    # только ссылка на плейлист (src — id контейнера площадки). При входе список заново
+    # запрашивается у стриминга целиком, ничего не сокращается: видно обновлённый плейлист.
+
+    def _recent_from_history(self, key: str, service: str, track_oid: str) -> None:
+        """Заиграл трек, которого нет в «последнем просмотренном» списке (ресивер успел открыть другую папку
+        или плейлист запущен из веб-панели) — ищем плейлист с этим треком среди недавно просмотренных."""
+        try:
+            with self._current_lock:
+                cands = list(self._browsed_hist.get(key) or [])
+                cands += [e for e in (self._web_browsed.get(key) or []) if e.get("src")]
+            for e in cands:
+                tracks = e.get("tracks") or []
+                if e.get("src") and any(t.get("oid") == track_oid for t in tracks):
+                    self._remember_recent(key, e.get("title") or "", e["src"], tracks)
+                    return
+        except Exception as ex:   # noqa: BLE001
+            log.debug("recent_from_history: %s", ex)
+
+    def _recent_key(self, service: str, client_ip: Optional[str] = None) -> str:
+        return self._current_key(service, client_ip)
+
+    def list_recent_folders(self, service: str) -> List[dict]:
+        service = self._svc_key(service)
+        key = self._current_key(service)
+        with self._recent_lock:
+            folders = self._recent.get(key)
+            if folders is None and key != service:
+                folders = self._recent.get(service)
+            return [dict(f) for f in (folders or [])]
+
+    def recent_playlist_count(self, service: str) -> int:
+        try:
+            return len(self.list_recent_folders(service))
+        except Exception:
+            return 0
+
+    def _with_recent_folder(self, service: str, items: List[str]) -> List[str]:
+        """Добавить в корень площадки папку «Последние плейлисты» (после «Текущего плейлиста»)."""
+        try:
+            cont = self._container(f"{service}:recent", service, self.RECENT_TITLE,
+                                   self.recent_playlist_count(service))
+            marker = f'<container id="{_esc(self._acc_id(service + ":current"))}"'
+            pos = 0
+            for i, it in enumerate(items):
+                if it.startswith(marker):
+                    pos = i + 1
+                    break
+            return list(items[:pos]) + [cont] + list(items[pos:])
+        except Exception as e:
+            log.debug("with_recent_folder: %s", e)
+            return items
+
+    def _recent_src_ok(self, src: str) -> bool:
+        """Можно ли заново открыть этот контейнер (плейлист), а не динамический список."""
+        if not src or ":" not in src:
+            return False
+        svc, _, rest = src.partition(":")
+        if svc not in self.RECENT_SERVICES:
+            return False
+        if rest == "current" or rest.startswith("current:") \
+                or rest == "recent" or rest.startswith("recent:"):
+            return False
+        if src.startswith("deezer:flowcfg:") or src.startswith(YA_WAVE_PRESET_PREFIX):
+            return False
+        return True
+
+    def _remember_recent(self, key: str, title: str, src: str, tracks) -> None:
+        """Плейлист src начал играть: поднять наверх «Последних плейлистов» (или добавить)."""
+        try:
+            if not self._recent_src_ok(src):
+                return
+            n = len(tracks) if not isinstance(tracks, int) else int(tracks)
+            if n <= 0:
+                return
+            rid = hashlib.md5(src.encode("utf-8")).hexdigest()[:10]
+            title = (title or "").strip() or "Плейлист"
+            changed = False
+            with self._recent_lock:
+                folders = list(self._recent.get(key) or [])
+                ex = next((f for f in folders if f.get("id") == rid), None)
+                if ex is None:
+                    # те же правила, что и у «Текущего плейлиста»: страницы артистов, альбомы
+                    # «целиком одного исполнителя» и т.п. в историю не берём
+                    # настоящие плейлисты (свои/чужие) помним всегда: повторы исполнителя там норма
+                    is_pl = any(m in src for m in (":pl:", ":likedpl:", ":collection:", ":playlist"))
+                    if not is_pl and not isinstance(tracks, int):
+                        why = self._current_skip_reason(tracks)
+                        if why:
+                            log.info("recent: «%s» не добавляю — %s", title, why)
+                            return
+                    folders.insert(0, {"id": rid, "title": title, "src": src,
+                                       "count": n, "updated": time.time()})
+                    changed = True
+                    log.info("recent: добавлен «%s» (%d треков, %s)", title, n, src)
+                else:
+                    if self._is_fallback_title(title) and not self._is_fallback_title(ex.get("title") or ""):
+                        title = ex.get("title") or title
+                    if folders[0] is not ex or ex.get("title") != title or int(ex.get("count") or 0) != n:
+                        ex["title"], ex["count"], ex["updated"] = title, n, time.time()
+                        folders = [ex] + [f for f in folders if f is not ex]
+                        changed = True
+                if changed:
+                    folders = folders[: max(1, int(self.recent_max_folders))]
+                    self._recent[key] = folders
+            if changed:
+                self._save_recent()
+        except Exception as e:   # noqa: BLE001
+            log.debug("remember_recent: %s", e)
+
+    def _recent_children(self, service: str, object_id: str) -> List[str]:
+        """{service}:recent → список плейлистов; {service}:recent:{id} → СВЕЖИЙ состав плейлиста."""
+        self._check_current_perms()
+        prefix = f"{service}:recent"
+        if object_id == prefix:
+            return [
+                self._container(f"{prefix}:{f.get('id')}", prefix, f.get("title") or "Плейлист",
+                                int(f.get("count") or 0))
+                for f in self.list_recent_folders(service)
+            ]
+        if not object_id.startswith(prefix + ":"):
+            return []
+        rid = object_id[len(prefix) + 1:]
+        entry = next((f for f in self.list_recent_folders(service) if f.get("id") == rid), None)
+        if not entry:
+            return []
+        src = entry.get("src") or ""
+        if not self._recent_src_ok(src):
+            return []
+        tls = self._request_tls
+        prev_src = getattr(tls, "src_oid", None)
+        tls.src_oid = src      # при play список запомнится как этот плейлист, а не как «recent:…»
+        try:
+            items = self._children_inner(src)
+        finally:
+            tls.src_oid = prev_src
+        # элементы принадлежат этой папке (parentID), состав — как сейчас у стриминга
+        old = f'parentID="{_esc(self._acc_id(src))}"'
+        new = f'parentID="{_esc(self._acc_id(object_id))}"'
+        items = [it.replace(old, new, 1) if it.startswith("<item") else it for it in items]
+        n_now = len(items)
+        if n_now and int(entry.get("count") or 0) != n_now:
+            key = self._current_key(self._svc_key(service))
+            with self._recent_lock:
+                for f in (self._recent.get(key) or self._recent.get(self._svc_key(service)) or []):
+                    if f.get("id") == rid:
+                        f["count"] = n_now
+            self._save_recent()
+        return items
+
+    def configure_recent(self, max_folders: Optional[int] = None) -> int:
+        """Сколько последних плейлистов помнить (1…RECENT_LIMIT). Возвращает, сколько убрано."""
+        if max_folders is not None:
+            try:
+                self.recent_max_folders = max(1, min(int(max_folders), self.RECENT_LIMIT))
+            except (TypeError, ValueError):
+                pass
+        removed = 0
+        with self._recent_lock:
+            lim = int(self.recent_max_folders)
+            for key, folders in list(self._recent.items()):
+                if len(folders) > lim:
+                    removed += len(folders) - lim
+                    self._recent[key] = folders[:lim]
+        if removed:
+            self._save_recent()
+            self.bump_update_id()
+        return removed
+
+    def recent_overview(self) -> List[dict]:
+        """Все «последние плейлисты» по всем площадкам/устройствам (для веб-панели)."""
+        out = []
+        with self._recent_lock:
+            for key, folders in self._recent.items():
+                for f in folders:
+                    out.append({"key": key, "id": f.get("id"), "title": f.get("title") or "Плейлист",
+                                "count": int(f.get("count") or 0),
+                                "updated": float(f.get("updated") or 0)})
+        return out
+
+    def clear_recent(self, service: Optional[str] = None) -> int:
+        n = 0
+        with self._recent_lock:
+            for key in list(self._recent.keys()):
+                base = key.partition("@")[0].split(".", 1)[0]
+                if service is None or base == service:
+                    n += len(self._recent.pop(key) or [])
+        if n:
+            self._save_recent()
+            self.bump_update_id()
+        return n
+
+    def _save_recent(self) -> None:
+        try:
+            with self._recent_lock:
+                data = {k: list(v) for k, v in self._recent.items() if v}
+            self._write_json_file(self._recent_path, data)
+        except Exception as e:   # noqa: BLE001
+            log.warning("save recent playlists: %s", e)
+
+    def _load_recent(self) -> None:
+        if not self._recent_path or not os.path.isfile(self._recent_path):
+            return
+        with open(self._recent_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return
+        with self._recent_lock:
+            for key, folders in data.items():
+                if isinstance(folders, list):
+                    self._recent[key] = [x for x in folders
+                                         if isinstance(x, dict) and x.get("id") and x.get("src")]
 
     # ---------- UPnP SystemUpdateID ----------
 
@@ -2215,9 +2616,11 @@ class ContentTree:
             scope, object_id = self._acc_enter(object_id)
             if scope is None:
                 return self._empty_didl(), 0, 0
+            self._request_tls.src_oid = object_id   # какой контейнер листают (для «Последних плейлистов»)
             with scope:
                 return self._browse_inner(object_id, starting_index, requested_count)
         finally:
+            self._request_tls.src_oid = None
             # Не оставляем значения в потоке: keep-alive соединение обслуживает
             # следующие запросы тем же потоком, а внутренние вызовы (BrowseMetadata
             # → _children) не должны считаться «входом в папку».
@@ -2665,9 +3068,17 @@ class ContentTree:
                 items.append(self._container(ZAYCEV, ROOT, "Zaycev.net", 5))
             return items
 
+        svc_r, _sep, rest_r = object_id.partition(":")
+        if svc_r in self.RECENT_SERVICES:
+            if rest_r == "recent" or rest_r.startswith("recent:"):
+                return self._recent_children(svc_r, object_id)
+
         for prov in self._providers:
             if prov.handles(object_id):
-                return prov.children(object_id)
+                res = prov.children(object_id)
+                if object_id in self.RECENT_SERVICES:
+                    res = self._with_recent_folder(object_id, res)
+                return res
         return []
 
     def _radio_count(self) -> int:

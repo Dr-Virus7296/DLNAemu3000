@@ -127,7 +127,8 @@ def _b(v) -> Optional[bool]:
 def _nt(s: str) -> str:
     """Нормализация названий для сравнения (регистр, пробелы, знаки, кавычки)."""
     # убираем типичные «умные» кавычки и лишние пробелы до фильтра alnum
-    s = (s or "").casefold()
+    from .translit import translit as translit_always   # только если транслит включён
+    s = translit_always(s or "").casefold()
     for a, b in (("\u201c", ""), ("\u201d", ""), ("\u2018", ""), ("\u2019", ""),
                  ("«", ""), ("»", ""), ("\"", ""), ("'", "")):
         s = s.replace(a, b)

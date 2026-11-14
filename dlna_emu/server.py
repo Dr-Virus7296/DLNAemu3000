@@ -20,6 +20,8 @@ from .deezer_client import DeezerClient
 from .drivemusic_client import DriveMusicClient
 from .zaycev_client import ZaycevClient
 from . import radio_proxy
+from . import translit as _translit
+from . import tagstream as _tagstream
 from .akniga_client import AknigaClient
 from .promodj_client import PromoDjClient
 from .radio_m3u import RadioLibrary
@@ -387,6 +389,70 @@ class DLNAHandler(BaseHTTPRequestHandler):
         except self._CONN_ERRORS:
             log.debug("range send: client aborted")
 
+    # ---------- транслит тегов внутри аудиопотока ---------------------
+
+    _TAGFILTER_PATH_RE = re.compile(r"^/stream/(?!radio/)")
+
+    def end_headers(self):
+        """Если включён транслит — тело аудиопотока пойдёт через TagStreamFilter (см. tagstream.py):
+        теги артист/трек/альбом внутри файла (ID3/FLAC/M4A) подменяются латиницей, размер потока не меняется."""
+        self._tag_filter_teardown()                         # второй ответ в том же запросе — без двойной обёртки
+        filt = None
+        try:
+            filt = self._tag_filter_prepare()
+        except Exception as e:                              # noqa: BLE001
+            log.debug("tag filter prepare: %s", e)
+        super().end_headers()                               # заголовки уходят в сырой wfile
+        if filt is not None:
+            self._tag_raw_wfile = self.wfile
+            self.wfile = filt
+
+    def _tag_filter_prepare(self):
+        if self.command != "GET" or not _translit.is_enabled():
+            return None
+        path = urlparse(self.path).path
+        if not self._TAGFILTER_PATH_RE.match(path):
+            return None
+        raw = b"".join(getattr(self, "_headers_buffer", []) or []).decode("latin-1", "replace")
+        lines = raw.split("\r\n")
+        m = re.match(r"HTTP/\d\.\d (\d{3})", lines[0] if lines else "")
+        if not m or int(m.group(1)) not in (200, 206):
+            return None
+        hdr = {}
+        for ln in lines[1:]:
+            k, sep, v = ln.partition(":")
+            if sep:
+                hdr[k.strip().lower()] = v.strip()
+        if hdr.get("content-encoding"):
+            return None
+        ctype = (hdr.get("content-type") or "").lower()
+        if ctype.startswith(("text/", "image/")):
+            return None
+        chunked = "chunked" in (hdr.get("transfer-encoding") or "").lower()
+        try:
+            clen = int(hdr["content-length"]) if "content-length" in hdr else None
+        except ValueError:
+            clen = None
+        start, total = 0, clen
+        cr = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", hdr.get("content-range") or "")
+        if cr:
+            start = int(cr.group(1))
+            total = int(cr.group(3)) if cr.group(3) != "*" else None
+        if chunked:
+            clen = None
+        filt = _tagstream.TagStreamFilter(start=start, total=total, body_len=clen)
+        return _tagstream.FilteredWriter(self.wfile, filt, chunked, label=path)
+
+    def _tag_filter_teardown(self) -> None:
+        w = self.wfile
+        if isinstance(w, _tagstream.FilteredWriter):
+            try:
+                w.finish()
+            except Exception:                               # noqa: BLE001
+                pass                                        # клиент уже ушёл
+            finally:
+                self.wfile = getattr(self, "_tag_raw_wfile", None) or w._raw
+
     # ---------- HTTP verb handling ------------------------------------
 
     def do_HEAD(self):
@@ -401,6 +467,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
         try:
             return self._do_GET_impl(head_only=head_only)
         finally:
+            self._tag_filter_teardown()
             if is_stream and client_ip:
                 try:
                     end_active_stream(client_ip)
@@ -2318,7 +2385,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     _human(object_id), flag, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(didl)}</Result>"
+                    f"<Result>{escape(_translit.translit_didl(didl))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     f"<UpdateID>{upd}</UpdateID>"
@@ -2364,7 +2431,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     container_id, query, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(didl)}</Result>"
+                    f"<Result>{escape(_translit.translit_didl(didl))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     "<UpdateID>1</UpdateID>"
@@ -2822,6 +2889,17 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
         )
     except Exception as e:
         log.warning("current_playlists settings: %s", e)
+    # «Последние плейлисты» (сколько помнить) и транслит названий для ресиверов
+    try:
+        _cp = cfg.get("current_playlists") or {}
+        tree.configure_recent(max_folders=_cp.get("recent_max", ContentTree.RECENT_DEFAULT))
+        _tl_cfg = cfg.get("translit") or {}
+        _tl_on = _tl_cfg.get("enabled") if isinstance(_tl_cfg, dict) else _tl_cfg
+        if isinstance(_tl_on, str):
+            _tl_on = _tl_on.lower() in ("1", "true", "yes", "on")
+        _translit.set_enabled(bool(_tl_on))
+    except Exception as e:
+        log.warning("recent/translit settings: %s", e)
     # Автоочистка «Текущий плейлист» по сроку из config.yaml
     try:
         _cp = cfg.get("current_playlists") or {}

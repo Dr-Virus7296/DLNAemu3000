@@ -57,7 +57,9 @@ def parse_nlax(msg: str) -> Optional[dict]:
 
 
 def _nt(s: str) -> str:
-    return "".join(ch for ch in (s or "").casefold() if ch.isalnum())
+    # с включённым транслитом ресивер показывает латиницу — сравниваем обе стороны в транслите
+    from .translit import translit as translit_always   # только если транслит включён
+    return "".join(ch for ch in translit_always(s or "").casefold() if ch.isalnum())
 
 
 def pick_item(items: Dict[int, str], want: str, hint: Optional[int]) -> Optional[int]:

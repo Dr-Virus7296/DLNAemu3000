@@ -1014,9 +1014,11 @@ def _restarting_body(port: int) -> str:
 #  Страницы
 # ============================================================
 
-def _folder_queue(tree, cl: dict, svc: str, limit: int = 40) -> dict:
+def _folder_queue(tree, cl: dict, svc: str, limit: int = 0) -> dict:
     """«Далее» для сетевого хранилища / USB / локальных файлов: аудио из папки играющего файла,
-    в том же порядке, что и на ресивере (папки сверху нет — только файлы), начиная с текущего."""
+    в том же порядке, что и на ресивере (папки сверху нет — только файлы). Список показываем целиком,
+    с первого файла папки (предыдущие треки тоже видны), без ограничения длины; limit > 0 — обрезать.
+    «browse» — ключ этой папки для обзора соседних/верхних папок во вкладке «Далее»."""
     import posixpath
     from .files_lib import AUDIO_EXT
     from urllib.parse import quote as _q
@@ -1065,10 +1067,12 @@ def _folder_queue(tree, cl: dict, svc: str, limit: int = 40) -> dict:
         return {}
     i = entries.index(cur_name)
     items = []
-    for n, name in enumerate(entries[i:i + limit]):
+    shown = entries if limit <= 0 else entries[i:i + limit]
+    base = 0 if limit <= 0 else i
+    for n, name in enumerate(shown, start=base):
         title = re.sub(r"\.[^.]{1,5}$", "", name)
         it = {"title": title, "artist": "", "album": "", "duration": 0, "cover": "",
-              "current": n == 0}
+              "current": n == i}
         if svc == "net":
             key = f"{sid}/{parent + '/' if parent else ''}{name}"
             it["key"] = "net|" + key
@@ -1082,10 +1086,72 @@ def _folder_queue(tree, cl: dict, svc: str, limit: int = 40) -> dict:
             fid = cov.register_file_path(abs_p) if cov is not None else ""
             if fid:
                 it["cover"] = _dlna_cover_url(f"/cover/file/{fid}")
-            elif n == 0 and cl.get("cover"):
+            elif n == i and cl.get("cover"):
                 it["cover"] = _dlna_cover_url(cl["cover"])
         items.append(it)
-    return {"ok": True, "title": folder_title, "total": len(entries), "index": i, "items": items}
+    browse = ("net|" + sid + ("/" + parent if parent else "")) if svc == "net" else ("file|" + parent)
+    return {"ok": True, "title": folder_title, "total": len(entries), "index": i, "items": items,
+            "browse": browse}
+
+
+def _queue_browse(host: str, dkey: str) -> dict:
+    """Вкладка «Далее» → «📁 Папки»: обзор каталогов выше и рядом с играющей папкой, чтобы запустить
+    трек из другой папки. dkey: «net|» — список хранилищ, «net|sid/путь» — папка хранилища,
+    «file|» — корни USB/локальной папки, «file|/абс/путь» — папка внутри корней. Выше корня не выйти."""
+    from .files_lib import AUDIO_EXT, FilesLibrary
+    import posixpath
+    tree = _STATE.get("tree")
+    if tree is None:
+        return {"ok": False, "reason": "каталог недоступен"}
+    kind, _, body = (dkey or "").partition("|")
+    nat = FilesLibrary._natkey
+    out = {"ok": True, "title": "", "parent": None, "dirs": [], "files": []}
+    try:
+        if kind == "net":
+            mgr = getattr(tree, "netstorage", None)
+            if mgr is None:
+                return {"ok": False, "reason": "сетевые хранилища не подключены"}
+            sid, _, rel = body.partition("/")
+            if not sid:                                    # верхний уровень: список хранилищ
+                out["title"] = "Сетевые хранилища"
+                out["dirs"] = [{"title": st.name, "dir": f"net|{st.sid}"} for st in mgr.all()]
+                return out
+            st = mgr.get(sid)
+            if st is None:
+                return {"ok": False, "reason": "хранилище не найдено"}
+            rel = rel.strip("/")
+            out["title"] = st.name + (" / " + rel if rel else "")
+            up = rel.rpartition("/")[0]
+            out["parent"] = (f"net|{sid}/{up}" if up else f"net|{sid}") if rel else "net|"
+            ents = sorted(st.list_dir(rel), key=lambda e: nat(e.name))
+            for e in ents:
+                if e.name.startswith("."):
+                    continue
+                path = f"{rel}/{e.name}" if rel else e.name
+                if e.is_dir:
+                    out["dirs"].append({"title": e.name, "dir": f"net|{sid}/{path}"})
+                elif posixpath.splitext(e.name)[1].lower() in AUDIO_EXT:
+                    out["files"].append({"title": re.sub(r"\.[^.]{1,5}$", "", e.name),
+                                         "key": f"net|{sid}/{path}"})
+        elif kind == "file":
+            fl = getattr(tree, "files", None)
+            if fl is None:
+                return {"ok": False, "reason": "локальные файлы не подключены"}
+            r = fl.browse(body)                            # сам проверяет, что путь внутри корней
+            if r.get("error"):
+                return {"ok": False, "reason": r["error"]}
+            out["title"] = r.get("path") or "Корни"
+            par = r.get("parent")
+            out["parent"] = None if par is None else ("file|" + par)
+            out["dirs"] = [{"title": d["name"], "dir": "file|" + d["path"]} for d in r.get("dirs") or []]
+            out["files"] = [{"title": re.sub(r"\.[^.]{1,5}$", "", f["name"]), "key": "file|" + f["path"]}
+                            for f in r.get("files") or []]
+        else:
+            return {"ok": False, "reason": "обзор папок недоступен для этого источника"}
+    except Exception as e:   # noqa: BLE001
+        log.debug("queue browse: %s", e, exc_info=True)
+        return {"ok": False, "reason": "не удалось прочитать папку: " + str(e)}
+    return out
 
 
 def _search_save_item(tree, site: str, form: dict):
@@ -1728,6 +1794,15 @@ def _norm_title(t: str) -> str:
     return re.sub(r"[\W_]+", "", t, flags=re.UNICODE)
 
 
+def _untranslit(d):
+    """Ресивер сообщает название уже в транслите — в веб-панели показываем оригинал."""
+    try:
+        from . import translit as _tl
+        return _tl.restore_obj(d)
+    except Exception:
+        return d
+
+
 def _enrich_now_cover(d: dict) -> dict:
     """Если ресивер играет трек с нашего DLNA-сервера — берём обложку, которую знает сервер
     (она точно соответствует треку и известна сразу при старте потока), а не album_art.cgi ресивера.
@@ -2218,6 +2293,38 @@ def _radio_play_station(pid: str, idx: int) -> dict:
         return {"ok": bool(res.get("ok")), "error": res.get("error") or "", "title": stn.name}
     finally:
         _PLAY_LOCK.release()
+
+
+def _api_search_tracks(site: str, q: str) -> dict:
+    """Мини-поиск на странице «Сейчас играет»: треки на ОДНОЙ площадке (той, откуда играет текущий трек)."""
+    site = (site or "").lower()
+    q = (q or "").strip()
+    if site not in _SAVED_ROOT:
+        return {"ok": False, "error": "на этой площадке поиск треков не поддерживается"}
+    if len(q) < 2:
+        return {"ok": True, "site": site, "tracks": []}
+    cl = _STATE.get(site)
+    if cl is None or not (getattr(cl, "enabled", False) or (getattr(cl, "token", "") or "").strip()):
+        return {"ok": False, "error": "площадка не подключена"}
+    try:
+        items = cl.search_tracks(q, limit=15) or []
+    except Exception as e:   # noqa: BLE001
+        log.warning("api search tracks %s: %s", site, e)
+        return {"ok": False, "error": f"ошибка поиска: {e}"}
+    out = []
+    for tr in items[:15]:
+        tid = str(getattr(tr, "id", "") or "")
+        if not tid:
+            continue
+        out.append({
+            "id": tid, "artist": (getattr(tr, "artist", "") or "").strip(),
+            "title": (getattr(tr, "title", "") or "").strip() or tid,
+            "album": getattr(tr, "album", "") or "",
+            "album_id": getattr(tr, "release_id", "") or getattr(tr, "album_id", "") or "",
+            "duration": int(getattr(tr, "duration", 0) or 0),
+            "page_url": getattr(tr, "page_url", "") or "",
+        })
+    return {"ok": True, "site": site, "tracks": out}
 
 
 _EXCLUDE_JS = r"""
@@ -3322,6 +3429,39 @@ def _settings_body(flash: str = "") -> str:
     <code>enabled: false</code>. Аудио идёт напрямую с хранилища. Применяется сразу, без перезапуска.
   </p>
   <div style="font-size:12px;margin-top:6px">{ns_status}</div>
+  </div>
+</details>
+
+
+<details class="settings-spoiler">
+  <summary>Последние плейлисты</summary>
+  <div class="settings-body">
+<label>Сколько последних плейлистов помнить (для каждого стриминга и устройства)</label>
+  <input name="recent_max" type="number" min="1" max="50"
+         value="{html.escape(str((cfg.get("current_playlists") or {}).get("recent_max") or 10))}">
+  <p class="muted" style="margin-top:4px;font-size:12px">
+    Во всех стримингах на ресивере есть папка «🕘 Последние плейлисты» — плейлисты, из которых вы
+    включали треки, новые сверху. По умолчанию <code>10</code>, максимум <code>50</code>.
+    В отличие от «* Текущий плейлист», список здесь не сокращается: при входе плейлист заново
+    запрашивается у стриминга, и вы видите его актуальный состав.
+  </p>
+  </div>
+</details>
+
+
+<details class="settings-spoiler">
+  <summary>Транслит</summary>
+  <div class="settings-body">
+{_chk("translit_enabled", "Писать русские названия латиницей (для ресиверов)",
+        _b((cfg.get("translit") or {}).get("enabled") if isinstance(cfg.get("translit"), dict) else cfg.get("translit"), False),
+        "«тринадцать карат - как дела» → «trinadcat karat - kak dela»")}
+  <p class="muted" style="margin-top:4px;font-size:12px">
+    Касается папок, названий треков, исполнителей и альбомов, которые видит ресивер, в том числе
+    тегов внутри самих файлов и потоков (USB и стриминги: ID3 в MP3, теги FLAC и M4A) — они
+    подменяются «на лету» при отдаче, файлы не меняются. В веб-панели названия остаются как есть.
+    Применяется сразу; если ресивер держит старые названия в кэше — выйдите из папки и зайдите снова
+    (текущий трек подхватит транслит со следующего запуска).
+  </p>
   </div>
 </details>
 
@@ -6573,6 +6713,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
             h_ = (qs.get("host") or [""])[0]
             self._send_json(_radio_now_data(h_) if path == "/api/radio/now" else _radio_stations_data(h_))
             return
+        if path == "/api/search/tracks":
+            self._send_json(_api_search_tracks((qs.get("site") or [""])[0], (qs.get("q") or [""])[0]))
+            return
         if path == "/api/radio/history":
             self._send_json(_radio_history_data())
             return
@@ -6610,6 +6753,11 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_json(_queue_for_host((qs.get("host") or [""])[0]) if _eiscp_enabled()
                             else {"ok": False, "reason": "удалённое управление выключено"})
             return
+        if path == "/api/queue/browse":
+            self._send_json(_queue_browse((qs.get("host") or [""])[0], (qs.get("dir") or [""])[0])
+                            if _eiscp_enabled()
+                            else {"ok": False, "reason": "удалённое управление выключено"})
+            return
         if path in ("/onkyo", "/yamaha"):
             if not _brand_on("yamaha" if path == "/yamaha" else "onkyo"):
                 self._send_html(_page("Ресивер", _eiscp_disabled_card(), active="settings"))
@@ -6635,15 +6783,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/onkyo/status":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
-            self._send_json(_onkyo.manager.cmd("status"))
+            self._send_json(_untranslit(_onkyo.manager.cmd("status")))
             return
         if path == "/api/onkyo/live":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
-            self._send_json(_onkyo.manager.live_state())
+            self._send_json(_untranslit(_onkyo.manager.live_state()))
             return
         if path == "/api/nowplaying":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
-            self._send_json(_enrich_now_cover(_onkyo.manager.now_playing()))
+            self._send_json(_untranslit(_enrich_now_cover(_onkyo.manager.now_playing())))
             return
         if path == "/settings":
             self._send_html(_page("Настройки", _settings_body(), active="settings"))
@@ -7855,6 +8003,10 @@ class WebUIHandler(BaseHTTPRequestHandler):
             cfg["covers"]["max_px"] = _i("covers_max_px", 600, 0, 4096)
             cfg["covers"]["cache_items"] = _i("covers_cache_items", 48, 4, 512)
 
+            # --- последние плейлисты / транслит ---
+            cfg["current_playlists"]["recent_max"] = _i("recent_max", 10, 1, 50)
+            cfg["translit"] = {"enabled": _b("translit_enabled")}
+
             path_cfg = _config_path()
             try:
                 _save_yaml(cfg, path_cfg)
@@ -7941,6 +8093,16 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     _tr.radio_covers = bool(cfg["covers"]["radio"])
                 if _cv is not None:
                     _cv.radio_nowplaying = bool(cfg["covers"]["radio_nowplaying"])
+                try:
+                    from . import translit as _tlit
+                    _tl_changed = _tlit.is_enabled() != bool(cfg["translit"]["enabled"])
+                    _tlit.set_enabled(bool(cfg["translit"]["enabled"]))
+                    if _tr is not None and hasattr(_tr, "configure_recent"):
+                        _tr.configure_recent(max_folders=cfg["current_playlists"]["recent_max"])
+                    if _tl_changed and _tr is not None:
+                        _tr.bump_update_id()      # ресиверы перечитают названия
+                except Exception as e:
+                    log.warning("recent/translit apply: %s", e)
 
                 # живые флаги enabled у клиентов-источников
                 dm_cli = _STATE.get("drivemusic")

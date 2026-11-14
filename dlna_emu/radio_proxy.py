@@ -206,6 +206,11 @@ class _IcyMux:
 
     def _block(self) -> bytes:
         t = (self.title_fn() or "")
+        try:
+            from .translit import translit as _tl    # транслит названия трека для ресивера
+            t = _tl(t)
+        except Exception:
+            pass
         if t == self.sent:
             return b"\x00"
         self.sent = t
@@ -410,6 +415,14 @@ def _wrap(res, client_meta: bool, key: str, url: str = "", retries: int = 0):
         cur_it = it
         parser = _IcyParser(metaint, on_meta) if metaint else None
         mux: Optional[_IcyMux] = None     # появляется после переподключения
+        if out_metaint and parser is not None:
+            try:
+                from .translit import is_enabled as _tl_on
+                if _tl_on():
+                    # транслит включён: блоки ICY не пересылаем как есть, а пересобираем сами
+                    mux = _IcyMux(out_metaint, out_metaint, lambda: live_title(key))
+            except Exception:
+                mux = None
         attempts = 0
         conn_bytes = 0
         while True:

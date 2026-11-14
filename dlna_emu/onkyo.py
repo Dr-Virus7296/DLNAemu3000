@@ -1555,6 +1555,11 @@ def _find_avtransport_control(desc_url: str) -> Optional[str]:
 
 def _soap_play(control_url: str, stream_url: str, title: str = "DLNA-emu") -> dict:
     """SetAVTransportURI + Play on MediaRenderer."""
+    try:
+        from .translit import translit as _tl
+        title = _tl(title)     # транслит названия для ресивера (если включён в настройках)
+    except Exception:
+        pass
     # detect mime from url
     low = stream_url.lower()
     if ".flac" in low:
@@ -2103,7 +2108,10 @@ OnkyoManager.is_online = _is_online
 
 def _nt(s: str) -> str:
     """Нормализация для сравнения названий: без регистра, эмодзи, знаков и пробелов."""
-    return "".join(ch for ch in (s or "").casefold() if ch.isalnum())
+    # кириллица → латиница: при включённом транслите ресивер показывает названия латиницей,
+    # а путь по каталогу ведётся по оригинальным названиям — сравниваем обе стороны в транслите
+    from .translit import translit as translit_always   # только если транслит включён
+    return "".join(ch for ch in translit_always(s or "").casefold() if ch.isalnum())
 
 
 def _best_line(lines: List[tuple], want: str, index: Optional[int] = None) -> Optional[tuple]:
