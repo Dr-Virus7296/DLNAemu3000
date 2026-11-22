@@ -34,11 +34,13 @@ log = logging.getLogger("dlna_emu.tagger")
 
 COVER_PX = 500
 MARKER = "DLNA_EMU_TAGS"
-MARKER_VER = "1"
+MARKER_VER = "2"     # 2: исполнители «A & B», «(feat. …)» в названии, тег ARTISTS. Файл с маркером другой версии
+#                      при повторной загрузке получает теги заново (аудио не перекачивается)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 Meta = Dict[str, str]
+ARTISTS_SEP = "\x1f"          # разделитель списка в meta["artists"] (значения meta — строки)
 _HTTP = requests.Session()
 _HTTP.headers["User-Agent"] = UA
 _warned_pil = False
@@ -147,6 +149,10 @@ def _id3_frames(meta: Meta, cover: Optional[bytes]) -> bytes:
         fr.append(_frame("TYER", _t(m.group(1))))
         if m.group(2):
             fr.append(_frame("TDAT", _t(m.group(3) + m.group(2))))        # DDMM
+    arts = [x for x in (meta.get("artists") or "").split(ARTISTS_SEP) if x]
+    if arts:                                                # TXXX:ARTISTS — все исполнители (UTF-16, значения через «; »)
+        fr.append(_frame("TXXX", b"\x01\xff\xfe" + "ARTISTS".encode("utf-16-le") + b"\x00\x00"
+                         + b"\xff\xfe" + "; ".join(arts).encode("utf-16-le")))
     fr.append(_frame("TXXX", b"\x00" + MARKER.encode() + b"\x00" + MARKER_VER.encode()))
     if cover:
         mime = b"image/png" if cover[:4] == b"\x89PNG" else b"image/jpeg"
@@ -192,6 +198,9 @@ def _vorbis_block(meta: Meta) -> bytes:
         pairs.append(("DISCNUMBER", meta["disc"]))
         if meta.get("disctotal"):
             pairs += [("DISCTOTAL", meta["disctotal"]), ("TOTALDISCS", meta["disctotal"])]
+    for a_ in (meta.get("artists") or "").split(ARTISTS_SEP):
+        if a_:
+            pairs.append(("ARTISTS", a_))                   # по одному полю ARTISTS на исполнителя
     pairs.append((MARKER, MARKER_VER))
     out = struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", len(pairs))
     for k, v in pairs:
@@ -301,6 +310,9 @@ def _ilst(meta: Meta, cover: Optional[bytes]) -> bytes:
         items.append(free("LABEL", meta["label"]))
     if meta.get("isrc"):
         items.append(free("ISRC", meta["isrc"]))
+    arts = [x for x in (meta.get("artists") or "").split(ARTISTS_SEP) if x]
+    if arts:
+        items.append(free("ARTISTS", "; ".join(arts)))
     items.append(free(MARKER, MARKER_VER))
     if cover:
         items.append(_atom(b"covr", _data_atom(14 if cover[:4] == b"\x89PNG" else 13, cover)))
@@ -429,30 +441,49 @@ def write_tags(path: str, meta: Meta, cover_jpeg: Optional[bytes]) -> bool:
     return False
 
 
-def is_tagged(path: str) -> bool:
-    """Есть ли в файле наш служебный маркер (теги уже вшиты этой программой)."""
+def marker_version(path: str) -> str:
+    """Версия служебного маркера в файле ('' — наших тегов нет; '1' — теги старой версии)."""
     try:
         with open(path, "rb") as f:
             head = f.read(10)
+            blob = b""
             if head[:4] == b"fLaC":
                 for typ, off, ln in _flac_blocks(f) or []:
                     if typ == 4 and ln < 4 * 1024 * 1024:
                         f.seek(off)
-                        return (MARKER + "=").encode() in f.read(ln)
-                return False
-            if head[4:8] == b"ftyp":
+                        blob = f.read(ln)
+                        break
+                m = re.search(MARKER.encode() + rb"=(\d+)", blob)
+            elif head[4:8] == b"ftyp":
                 for typ, off, size in _mp4_top(f, os.path.getsize(path)):
                     if typ == b"moov" and size < 64 * 1024 * 1024:
                         f.seek(off)
-                        return MARKER.encode() in f.read(size)
-                return False
-            if head[:3] == b"ID3":
+                        blob = f.read(size)
+                        break
+                m = re.search(MARKER.encode() + rb".{4}data.{8}(\d+)", blob, re.S)
+            elif head[:3] == b"ID3":
                 n = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
                 f.seek(10)
-                return (MARKER.encode() + b"\x00") in f.read(min(n, 16 * 1024 * 1024))
+                blob = f.read(min(n, 16 * 1024 * 1024))
+                m = re.search(MARKER.encode() + rb"\x00(\d+)", blob)
+            else:
+                return ""
+            if m:
+                return m.group(1).decode()
+            return "1" if MARKER.encode() in blob else ""
     except Exception as e:                                  # noqa: BLE001
-        log.debug("is_tagged %s: %s", path, e)
-    return False
+        log.debug("marker_version %s: %s", path, e)
+    return ""
+
+
+def is_tagged(path: str) -> bool:
+    """Теги этой версии программы уже вшиты (старая версия маркера — False: теги надо обновить)."""
+    return marker_version(path) == MARKER_VER
+
+
+def has_marker(path: str) -> bool:
+    """Файл с нашим маркером любой версии (признак того, что файл дописан целиком нашей программой)."""
+    return bool(marker_version(path))
 
 
 def read_summary(path: str) -> Dict[str, str]:
@@ -692,6 +723,93 @@ def _names(v) -> str:
     return ", ".join(out)
 
 
+_FEAT_WORDS = r"(?:feat\.?|ft\.?|featuring|при\s+уч(?:астии|\.)?|с\s+уч(?:астием|\.)?)"
+_FEAT_BLOCK_RE = re.compile(r"[\(\[]\s*(?:" + _FEAT_WORDS + r"|with)\s+([^\)\]]+?)\s*[\)\]]", re.I)
+_FEAT_TRAIL_RE = re.compile(r"\s+" + _FEAT_WORDS + r"\s+(.+?)\s*$", re.I)
+_NAME_SPLIT_RE = re.compile(r"\s*(?:,|;|&|\+|\s/\s|\s+x\s+|\s+and\s+|\s+и\s+)\s*", re.I)
+
+
+def _nk(s: str) -> str:
+    return re.sub(r"[\W_]+", "", (s or "").casefold().replace("ё", "е"))
+
+
+def _uniq_names(names) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for n in names or []:
+        n = re.sub(r"\s+", " ", str(n or "")).strip()
+        k = _nk(n)
+        if n and k and k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+def join_names(names) -> str:
+    """['A'] → 'A'; ['A','B'] → 'A & B'; ['A','B','C'] → 'A, B & C'."""
+    n = _uniq_names(names)
+    if len(n) <= 2:
+        return " & ".join(n)
+    return ", ".join(n[:-1]) + " & " + n[-1]
+
+
+def _feat_in_title(title: str) -> List[str]:
+    names: List[str] = []
+    for m in _FEAT_BLOCK_RE.finditer(title or ""):
+        names += _NAME_SPLIT_RE.split(m.group(1))
+    if not names:
+        m = _FEAT_TRAIL_RE.search(title or "")
+        if m:
+            names += _NAME_SPLIT_RE.split(m.group(1))
+    return _uniq_names(names)
+
+
+def compose_names(title: str, main, feat) -> Tuple[str, str, List[str]]:
+    """(строка исполнителей «A & B», название с «(feat. X)», список всех исполнителей).
+
+    Основные исполнители (Main) идут в artist через « & »; приглашённые (Featured) — в название «Title (feat. X & Y)»,
+    если их там ещё нет. Имена из «(feat. …)» в названии считаются приглашёнными и из основных убираются."""
+    main0 = _uniq_names(main)
+    in_title = _feat_in_title(title)
+    feat_l = _uniq_names(list(feat or []) + in_title)
+    fk = {_nk(x) for x in feat_l}
+    main_l = [x for x in main0 if _nk(x) not in fk] or main0[:1]
+    feat_l = [x for x in feat_l if _nk(x) not in {_nk(m) for m in main_l}]
+    new_title = (title or "").strip()
+    if feat_l and not in_title and new_title:
+        new_title = f"{new_title} (feat. {join_names(feat_l)})"
+    return join_names(main_l), new_title, _uniq_names(main_l + feat_l)
+
+
+def _parse_artist_string(artist: str) -> Tuple[List[str], List[str]]:
+    """Строка без структуры: «A feat. B & C» → (['A'], ['B', 'C']). Остальное остаётся как есть (одно имя)."""
+    a = (artist or "").strip()
+    if not a:
+        return [], []
+    m = re.search(r"\s+" + _FEAT_WORDS + r"\s+(.+)$", a, re.I)
+    if m:
+        return [a[:m.start()].strip()], _uniq_names(_NAME_SPLIT_RE.split(m.group(1)))
+    return [a], []
+
+
+def _name_list(v) -> List[str]:
+    out: List[str] = []
+    for x in v or []:
+        n = (x.get("name") or x.get("title") or "") if isinstance(x, dict) else str(x or "")
+        if n.strip():
+            out.append(n.strip())
+    return out
+
+
+def _put_roles(meta: Meta, main, feat) -> None:
+    """Сохранить роли исполнителей (collect() превратит их в artist / название / ARTISTS)."""
+    m, f = _uniq_names(main), _uniq_names(feat)
+    if m:
+        meta["_main"] = ARTISTS_SEP.join(m)
+    if f:
+        meta["_feat"] = ARTISTS_SEP.join(f)
+
+
 def _put(meta: Meta, key: str, val) -> None:
     v = str(val).strip() if val not in (None, "") else ""
     if v and v != "0":
@@ -704,6 +822,12 @@ def _collect_deezer(cl, tid: str, meta: Meta) -> Optional[bytes]:
     if not isinstance(r, dict) or r.get("error"):
         return None
     alb = r.get("album") or {}
+    main, feat = [], []
+    for c in r.get("contributors") or []:
+        nm = (c.get("name") or "").strip() if isinstance(c, dict) else ""
+        if nm:
+            (feat if str(c.get("role") or "").lower().startswith("feat") else main).append(nm)
+    _put_roles(meta, main or [(r.get("artist") or {}).get("name")], feat)
     _put(meta, "title", meta.get("title") or r.get("title"))
     _put(meta, "artist", meta.get("artist") or (r.get("artist") or {}).get("name"))
     _put(meta, "album", meta.get("album") or alb.get("title"))
@@ -739,6 +863,16 @@ def _collect_yandex_like(cl, tid: str, meta: Meta) -> Optional[bytes]:
         t = res[0]
         albums = [a for a in (t.get("albums") or []) if isinstance(a, dict)]
         a = albums[0] if albums else {}
+        main, feat, nxt_feat = [], [], False
+        for it in t.get("decomposed") or []:
+            if isinstance(it, str):
+                nxt_feat = bool(re.search(r"feat|ft\.|при уч|featuring", it, re.I))
+            elif isinstance(it, dict) and it.get("name"):
+                (feat if nxt_feat else main).append(it["name"])
+                nxt_feat = False
+        if not main:
+            main, feat = _name_list(t.get("artists")), []
+        _put_roles(meta, main, feat)
         _put(meta, "title", meta.get("title") or t.get("title"))
         _put(meta, "artist", meta.get("artist") or _names(t.get("artists")))
         _put(meta, "album", meta.get("album") or a.get("title"))
@@ -789,6 +923,9 @@ def _collect_zvuk(cl, tid: str, meta: Meta) -> Optional[bytes]:
             ra = _dig(rel, "artists")
             if isinstance(ra, list):
                 _put(meta, "albumartist", _names(ra))
+            ta = _dig(t, "artists", "artist_names")
+            if isinstance(ta, list):
+                _put_roles(meta, _name_list(ta), [])
     except Exception as e:                                  # noqa: BLE001
         log.debug("zvuk meta: %s", e)
     for size in ("1000x1000", "600x600", "400x400"):
@@ -855,5 +992,19 @@ def collect(site: str, tid: str, client, hints: Optional[dict] = None) -> Tuple[
                 meta[k] = v
         except Exception as e:                              # noqa: BLE001
             log.warning("метаданные %s/%s: %s", site, tid, e)
+    # исполнители: роли площадки (Main/Featured) → «A & B» в artist, «(feat. X)» в названии, список в ARTISTS
+    main = [x for x in meta.pop("_main", "").split(ARTISTS_SEP) if x]
+    feat = [x for x in meta.pop("_feat", "").split(ARTISTS_SEP) if x]
+    if not main:                                            # площадка ролей не отдала — разбираем строку «A feat. B»
+        main, feat2 = _parse_artist_string(meta.get("artist", ""))
+        feat += feat2
+    if main:
+        art_s, new_title, arts = compose_names(meta.get("title", ""), main, feat)
+        if art_s:
+            meta["artist"] = art_s
+        if new_title:
+            meta["title"] = new_title
+        if arts:
+            meta["artists"] = ARTISTS_SEP.join(arts)
     cover = prepare_cover(raw) if raw else None
     return meta, cover

@@ -446,6 +446,12 @@ class CoverService:
             while len(self._bytes) > self._cache_items:
                 self._bytes.popitem(last=False)
 
+    def invalidate(self) -> None:
+        """Сбросить кэш обложек и промахов (после правки вшитой обложки в файле)."""
+        with self._lock:
+            self._bytes.clear()
+            self._miss.clear()
+
     def _is_miss(self, key: str) -> bool:
         with self._lock:
             ts = self._miss.get(key)

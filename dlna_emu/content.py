@@ -3045,9 +3045,9 @@ class ContentTree:
                 self._container(RADIO, ROOT, "Radio", self._radio_count()),
             ]
             if self.files and self.files.roots:
-                items.append(self._container(FILES, ROOT, "Файлы (USB)", 0))
+                items.append(self._container(FILES, ROOT, "Локальные файлы", 0))
             if self.files and (self.files.roots or self.files.playlist_folders):
-                items.append(self._container(LOCALPL, ROOT, "Плейлисты (USB)", 0))
+                items.append(self._container(LOCALPL, ROOT, "Локальные плейлисты", 0))
             if self.netstorage and self.netstorage.storages:
                 items.append(self._container(NET, ROOT, "Сетевые хранилища", len(self.netstorage.storages)))
             if self.deezer and self.deezer.enabled:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import struct
 import threading
@@ -83,15 +84,21 @@ class SSDPServer(threading.Thread):
 
     def run(self) -> None:
         sock = self._make_udp()
-        bind_addr = self.announce_ip if self.announce_ip else ""
+        # На Linux/macOS сокет, привязанный к конкретному IP (bind("192.168.1.15", 1900)), НЕ получает multicast:
+        # ядро отдаёт ему только пакеты с адресом назначения 192.168.1.15, а M-SEARCH идёт на 239.255.255.250.
+        # В итоге приложения находят сервер только по периодическому NOTIFY (с задержкой ~interval секунд).
+        # Поэтому слушаем все интерфейсы, а интерфейс выбираем через вступление в группу и IP_MULTICAST_IF.
+        # Windows привязку к IP принимает, там оставляем прежнее поведение.
+        bind_addr = self.announce_ip if (self.announce_ip and os.name == "nt") else ""
         try:
-            # Сначала на LAN IP, потом на все интерфейсы
+            # Сначала на LAN IP (только Windows), потом на все интерфейсы
             try:
                 if bind_addr:
                     sock.bind((bind_addr, SSDP_PORT))
                     log.info("SSDP bound to %s:%s", bind_addr, SSDP_PORT)
                 else:
                     sock.bind(("", SSDP_PORT))
+                    log.info("SSDP bound to 0.0.0.0:%s (multicast-интерфейс: %s)", SSDP_PORT, self.announce_ip or "any")
             except OSError:
                 sock.close()
                 sock = self._make_udp()
@@ -130,6 +137,11 @@ class SSDPServer(threading.Thread):
                 self.last_error = f"membership: {e2}"
                 log.error("SSDP %s", self.last_error)
 
+        try:
+            # Linux: слушать только группы, в которые вступили мы (иначе сокет «слышит» группы других программ)
+            sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MULTICAST_ALL", 49), 0)
+        except OSError:
+            pass
         self._set_mcast_iface(sock)
         sock.settimeout(1.0)
         self._sock = sock

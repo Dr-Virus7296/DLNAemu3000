@@ -3006,6 +3006,8 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
             return c.get("stats") or {}
 
         _stats.get_stats().settings_fn = _stats_settings
+        _stats.get_stats().files_getter = lambda: getattr(tree, "files", None)
+        _stats.get_stats().usb_getter = lambda: getattr(httpd, "usb", None)
         _stats.get_stats().start_auto_scheduler(lambda: getattr(tree, "files", None), _stats_settings)
     except Exception as e:  # noqa: BLE001
         log.warning("stats: %s", e)

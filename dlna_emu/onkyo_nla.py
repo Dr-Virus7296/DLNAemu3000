@@ -4,7 +4,7 @@
 
   NLT…   ресивер сам присылает при каждой смене списка: номер слоя (глубина), число пунктов, название.
   NLAL zzzz ll xxxx yyyy   «дай пункты xxxx…xxxx+yyyy текущего слоя ll» → ответ NLAX…<XML со ВСЕМИ названиями>
-  NLAI zzzz ll xxxx ----   «выбери пункт xxxx слоя ll».
+  NLAI ll xxxx ----        «выбери пункт xxxx слоя ll» (БЕЗ номера запроса zzzz).
 
 В отличие от NLSL/NTCDOWN это не зависит от окна в 10 строк и от того, с какого числа ресивер
 считает курсор: пункт выбирается по абсолютному номеру, названия берутся из XML целиком.
@@ -19,6 +19,12 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger("dlna_emu.onkyo")
+
+
+def _nlai(layer: int, index: int) -> str:
+    """NLAI<слой:2><номер:4>---- — БЕЗ номера запроса (он только у NLAL). Так шлёт штатное приложение Onkyo:
+    «NLAI020001----» = слой 2, пункт 1 (проверено по перехвату TX-RZ30)."""
+    return "NLAI%02X%04X----" % (layer, index)
 
 
 class NlaUnsupported(Exception):
@@ -97,10 +103,12 @@ class NlaNavigator:
         self.nlt_seen: Optional[dict] = None   # последнее NLT из ЛЮБОГО ответа (оно часто приходит прямо на выбор)
 
     # ---------------------------------------------------------------- низкий уровень
-    def step(self, cmd: str, wait: float = 2.5, quiet: float = 0.35) -> List[str]:
+    def step(self, cmd: str, wait: float = 2.5, quiet: float = 0.35, until: Optional[Callable] = None) -> List[str]:
         if time.time() > self.t_end:
             raise NlaError("превышено время навигации")
-        rs = self.m._raw_quiet(cmd, wait=wait, quiet=quiet)
+        # until — вернуться сразу, как пришёл нужный ответ (а не ждать «тишины» quiet): так делает и штатное
+        # приложение Onkyo — NLAI → NLT нового списка приходит через ~0,1–0,25 с
+        rs = self.m._raw_quiet(cmd, wait=wait, quiet=quiet, until=until)
         log.info("eISCP %s -> %s", cmd, [r[:90] for r in rs[:10]])
         n = self._nlt_info(rs)
         if n:
@@ -156,7 +164,10 @@ class NlaNavigator:
                 last_err = p["error"]
             if not any(r.startswith("NLAX") for r in rs):
                 if not self.answered:
-                    # ресивер отвечает на всё остальное, а на NLAL молчит — модель NLA не умеет (TX-RZ30 именно так)
+                    if layer < 2:
+                        # штатное приложение Onkyo (перехват TX-RZ30) НИКОГДА не шлёт NLAL для слоёв 0–1 (корень NET и
+                        # список серверов) — там ресивер молчит. Это не значит, что модель не умеет NLA.
+                        raise NlaError(f"NLAL слой {layer}: ресивер не отвечает на слоях 0–1 (так и должно быть)")
                     raise NlaUnsupported("нет ответа NLAX на NLAL")
                 time.sleep(0.5)
                 continue
@@ -201,16 +212,44 @@ class NlaNavigator:
             raise NlaError(f"{what} «{title}» не найден в списке ресивера: {sample}")
         return idx, known[idx]
 
-    def select(self, layer: int, index: int) -> None:
+    def _layer_pred(self, layer: int) -> Callable[[List[str]], bool]:
+        def pred(rs: List[str]) -> bool:
+            n = self._nlt_info(rs)
+            return bool(n and n["layer"] == layer and n["total"] > 0)
+        return pred
+
+    def select(self, layer: int, index: int, until_layer: Optional[int] = None) -> None:
         self.nlt_seen = None
         seq = self._next()
-        self.step("NLAI%04X%02X%04X----" % (seq, layer, index), wait=2.0, quiet=0.3)
+        if until_layer is None:
+            self.step(_nlai(layer, index), wait=2.0, quiet=0.3)
+        else:
+            self.step(_nlai(layer, index), wait=6.0, quiet=0.3,
+                      until=self._layer_pred(until_layer))
 
     def enter(self, layer: int, total: int, title: str, hint: Optional[int], what: str) -> dict:
-        """Найти пункт по названию, выбрать его и дождаться нового списка (слой+1). → его NLT."""
+        """Открыть папку и дождаться нового списка (слой+1). → его NLT.
+
+        Быстрый путь (как в штатном приложении Onkyo): номер папки среди соседей известен из нашего же каталога —
+        шлём NLAI сразу, без NLAL-перебора, а правильность проверяем по названию в NLT, которое ресивер присылает
+        в ответ на выбор. Список читаем (NLAL) только если название не сошлось."""
+        if hint is not None and hint >= 0 and (not total or hint < total) and title:
+            self.select(layer, hint, until_layer=layer + 1)
+            nlt = self.wait_list(lambda n: n["layer"] == layer + 1 and n["total"] > 0, timeout=20.0)
+            if not nlt:
+                raise NlaError(f"{what} «{title}» не открылся (ресивер остался на слое {layer})")
+            got = nlt.get("title") or ""
+            if not got or _same(title, got):
+                log.info("%s «%s» → пункт %d слоя %d (по номеру из каталога, без перебора)", what, title, hint, layer)
+                return nlt
+            log.warning("%s: по номеру %d открылась «%s», а нужна «%s» — возвращаюсь и ищу по списку",
+                        what, hint, got, title)
+            self.nlt_seen = None
+            self.step("NTCRETURN", wait=3.0, quiet=0.3, until=self._layer_pred(layer))
+            self.wait_list(lambda n: n["layer"] == layer and n["total"] > 0, timeout=6.0)
         idx, real = self.find(layer, total, title, hint, what)
         log.info("%s «%s» → пункт %d («%s») слоя %d", what, title, idx, real, layer)
-        self.select(layer, idx)
+        self.select(layer, idx, until_layer=layer + 1)
         nlt = self.wait_list(lambda n: n["layer"] == layer + 1 and n["total"] > 0, timeout=20.0)
         if not nlt:
             raise NlaError(f"{what} «{title}» не открылся (ресивер остался на слое {layer})")
@@ -220,62 +259,153 @@ class NlaNavigator:
         return nlt
 
 
-def navigate(mgr, trail: List[dict], track: dict, server_hint: str, nlt_info: Callable) -> dict:
-    """NET → Music Server → сервер → папки trail → трек. Возвращает {"ok": True, "info": [ответы]}
-    либо бросает NlaUnsupported / NlaError."""
-    nav = NlaNavigator(mgr, nlt_info)
-    nav.step("PWR01", 1.5, 0.4)
-    rs_in = nav.step("SLI2B", 2.5)
-    nav.step("NTCTOP", 1.5, 0.3)
-    nlt = nlt_info(rs_in)           # без лишнего NLTQSTN: верхний слой NET — всегда 0
-    if not nlt or nlt.get("layer") != 0:
-        # NTCTOP уже выполнен; верхний слой NET — 0. Если ресивер не подтвердил — всё равно пробуем
-        nlt = {"layer": 0, "total": 0, "cursor": 0, "title": "NET"}
+def _same(a: str, b: str) -> bool:
+    x, y = _nt(a), _nt(b)
+    return bool(x and y and (x == y or (len(x) > 3 and (x in y or y in x))))
 
-    # 1) корень NET → Music Server
-    layer, total = 0, nlt.get("total") or 0
-    top = nav.titles(0, total, 0, total or 24)
-    if not top:
-        raise NlaError("верхний список NET пуст")
-    idx = pick_item(top, "Music Server", None)
-    if idx is None:
-        log.info("в корне NET нет «Music Server» (%s) — NSV000", list(top.values())[:12])
-        nav.nlt_seen = None
-        nav.step("NSV000", 2.5)
-        nlt = nav.wait_list(lambda n: n["layer"] >= 1 and n["total"] > 0, timeout=15.0)
-        if not nlt:
-            raise NlaError("Music Server не открылся")
-    else:
-        nav.select(0, idx)
-        nlt = nav.wait_list(lambda n: n["layer"] == 1 and n["total"] > 0, timeout=15.0)
-        if not nlt:
-            raise NlaError("Music Server не открылся")
-    layer, total = nlt["layer"], nlt["total"]
 
-    # 2) сам сервер (DLNA-emu)
-    servers = nav.titles(layer, total, 0, total)
-    if not servers:
-        raise NlaError("в Music Server нет ни одного сервера")
-    sidx = pick_item(servers, server_hint, None)
-    if sidx is None:
-        sidx = pick_item(servers, "DLNA", None)
-    if sidx is None:
-        raise NlaError(f"сервер «{server_hint}» не найден в Music Server: {list(servers.values())[:10]}")
-    log.info("сервер «%s» → пункт %d", servers[sidx], sidx)
-    nav.select(layer, sidx)
-    nlt = nav.wait_list(lambda n: n["layer"] == layer + 1 and n["total"] > 0, timeout=25.0)
+def _set_pos(mgr, trail: List[dict], layer_root: Optional[int]) -> None:
+    """Запомнить, в какой папке ресивер стоит сейчас (дальше путь строится от этого места, а не от корня)."""
+    try:
+        mgr._rx_pos = {"ts": time.time(), "host": mgr.active.host if mgr.active else "", "layer_root": layer_root,
+                       "base": None, "trail": [{"title": n.get("title"), "index": n.get("index")} for n in trail]}
+    except Exception:           # noqa: BLE001
+        pass
+
+
+def _try_resume(nav: "NlaNavigator", mgr, trail: List[dict]) -> Optional[Tuple[int, int, int, int]]:
+    """Ресивер уже стоит в какой-то папке нашего сервера? → (слой, пунктов, сколько папок пути уже открыто, слой корня
+    сервера). Поднимаемся «Назад» ровно на нужное число уровней; положение сверяем с самим ресивером (NLT)."""
+    pos = getattr(mgr, "_rx_pos", None)
+    host = mgr.active.host if mgr.active else ""
+    if not pos or pos.get("host") != host or time.time() - pos.get("ts", 0) > 900:
+        return None
+    cur, lroot = pos.get("trail") or [], pos.get("layer_root")
+    if lroot is None:
+        return None
+    nlt = None
+    for _ in range(3):
+        nlt = nav.list_info()
+        if not nlt:
+            return None
+        if nlt.get("ui") == "2":                       # экран плеера — вернуться к списку папки
+            nav.step("NTCRETURN", 1.5, 0.4)
+            nlt = None
+            continue
+        break
     if not nlt:
-        raise NlaError("сервер не открылся (DLNA-emu не ответил ресиверу?)")
-    layer, total = nlt["layer"], nlt["total"]
+        return None
+    depth = nlt["layer"] - lroot
+    if depth < 0 or depth > len(cur):
+        return None
+    if depth > 0 and not _same(cur[depth - 1].get("title") or "", nlt.get("title") or ""):
+        return None                                    # стоим не там, где помним
+    k = 0
+    while k < min(depth, len(trail)) and _same(cur[k].get("title") or "", trail[k].get("title") or "") \
+            and (cur[k].get("index") in (None, trail[k].get("index")) or trail[k].get("index") is None):
+        k += 1
+    if depth > k:
+        for _ in range(depth - k):
+            nav.nlt_seen = None
+            nav.step("NTCRETURN", 1.5, 0.4)
+        nlt = nav.list_info()
+        if not nlt or nlt["layer"] != lroot + k:
+            return None
+        if k > 0 and not _same(cur[k - 1].get("title") or "", nlt.get("title") or ""):
+            return None
+    if not nlt.get("total"):
+        return None
+    _set_pos(mgr, cur[:k], lroot)
+    log.info("NLA: ресивер уже в «%s» (глубина %d) — общий путь %d из %d папок", nlt.get("title"), depth, k, len(trail))
+    return nlt["layer"], nlt["total"], k, lroot
 
-    # 3) папки пути
-    for node in trail:
+
+def navigate(mgr, trail: List[dict], track: Optional[dict], server_hint: str, nlt_info: Callable,
+             use_resume: bool = True) -> dict:
+    """NET → Music Server → сервер → папки trail → трек (track=None — только дойти до папки: «синхронизация»).
+    Если ресивер уже стоит в папке этого сервера — идём от неё (N раз «назад», затем вниз), а не с корня.
+    Возвращает {"ok": True, "info": [ответы], "resumed": bool} либо бросает NlaUnsupported / NlaError."""
+    nav = NlaNavigator(mgr, nlt_info)
+    mgr._last_resumed = False
+    start = _try_resume(nav, mgr, trail) if use_resume else None
+    if start:
+        layer, total, k0, layer_root = start
+        mgr._last_resumed = True
+    else:
+        k0 = 0
+        mgr._rx_pos = None
+        layer, total, layer_root = _from_root(nav, mgr, server_hint, nlt_info)
+        _set_pos(mgr, [], layer_root)
+
+    # 3) папки пути (при продолжении от текущего места — только недостающие)
+    for i in range(k0, len(trail)):
+        node = trail[i]
         nlt = nav.enter(layer, total, node.get("title") or "", node.get("index"), "папка")
         layer, total = nlt["layer"], nlt["total"]
+        _set_pos(mgr, trail[:i + 1], layer_root)
+    if not track:
+        return {"ok": True, "info": [], "item": "", "resumed": bool(start)}
 
     # 4) трек
-    idx, real = nav.find(layer, total, track.get("title") or "", track.get("index"), "трек")
+    idx, real = None, ""
+    thint = track.get("index")
+    if thint is not None and thint >= 0 and (not total or thint < total) and track.get("title"):
+        one = nav.fetch(layer, thint, 1)          # один пункт вместо перебора окна/всего списка
+        if one and _same(track.get("title") or "", one[0]["title"]):
+            idx, real = thint, one[0]["title"]
+    if idx is None:
+        idx, real = nav.find(layer, total, track.get("title") or "", thint, "трек")
     log.info("трек «%s» → пункт %d («%s») слоя %d", track.get("title"), idx, real, layer)
     seq = nav._next()
-    info = nav.step("NLAI%04X%02X%04X----" % (seq, layer, idx), wait=2.5, quiet=0.4)
-    return {"ok": True, "info": info, "item": real}
+    info = nav.step(_nlai(layer, idx), wait=2.5, quiet=0.4)
+    return {"ok": True, "info": info, "item": real, "resumed": bool(start)}
+
+
+def _from_root(nav: "NlaNavigator", mgr, server_hint: str, nlt_info: Callable) -> Tuple[int, int, int]:
+    """Путь с корня: питание → NET → Music Server → сервер. → (слой, пунктов, слой корня сервера).
+
+    Слои 0–1 (корень NET и список серверов) короткие и приходят строками NLSU в самом ответе ресивера; штатное
+    приложение Onkyo на них NLAL не шлёт (ресивер на NLAL там не отвечает), а выбирает NLSL по номеру строки.
+    NLA (NLAL/NLAI) работает с содержимого сервера — слой 2 и глубже."""
+    from .onkyo import _best_line, _nls_lines
+
+    nav.step("PWR01", 1.5, 0.4)
+    rs_in = nav.step("SLI2B", 2.5)
+    rs_top = nav.step("NTCTOP", 1.5, 0.3)
+    top = _nls_lines(rs_top) or _nls_lines(rs_in)
+    nlt = nlt_info(rs_top) or nlt_info(rs_in)
+    for _ in range(6):                       # ресивер глубоко в каком-то списке/плеере — поднимаемся «Назад»
+        if top and (_best_line(top, "Music Server") or (nlt and nlt.get("layer") == 0)):
+            break
+        rs = nav.step("NTCRETURN", 1.5, 0.3)
+        top = _nls_lines(rs) or top
+        nlt = nlt_info(rs) or nlt
+        if not _nls_lines(rs) and not nlt_info(rs):
+            break
+
+    # 1) корень NET → Music Server
+    nav.nlt_seen = None
+    hit = _best_line(top, "Music Server") if top else None
+    rs = nav.step(f"NLSL{hit[0]}", 3.0, 0.4, until=nav._layer_pred(1)) if hit else \
+        nav.step("NSV000", 3.0, 0.4, until=nav._layer_pred(1))
+    lines = _nls_lines(rs)
+    nlt = nav.wait_list(lambda n: n["layer"] == 1 and n["total"] > 0, timeout=15.0)
+    if not nlt:
+        raise NlaError("Music Server не открылся")
+    lines = lines or _nls_lines(nav.step("", 0.6, 0.2))
+
+    # 2) сам сервер (DLNA-emu)
+    hit = (_best_line(lines, server_hint) or _best_line(lines, "DLNA")) if lines else None
+    if hit is None:
+        if lines and nlt["total"] <= len(lines):
+            hit = lines[0]
+        else:
+            raise NlaError(f"сервер «{server_hint}» не найден в Music Server: {[l[1] for l in lines][:10]}")
+    log.info("сервер «%s» → строка %s", hit[1], hit[0])
+    nav.nlt_seen = None
+    nav.step(f"NLSL{hit[0]}", 3.0, 0.4,
+             until=lambda rs: bool((n := nlt_info(rs)) and n["layer"] >= 2 and n["total"] > 0))
+    nlt = nav.wait_list(lambda n: n["layer"] >= 2 and n["total"] > 0, timeout=25.0)
+    if not nlt:
+        raise NlaError("сервер не открылся (DLNA-emu не ответил ресиверу?)")
+    return nlt["layer"], nlt["total"], nlt["layer"]

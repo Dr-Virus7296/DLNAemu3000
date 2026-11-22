@@ -7,7 +7,9 @@ Aligned with miracle2k/onkyo-eiscp packet format.
 from __future__ import annotations
 
 import collections
+import json
 import logging
+import os
 import re
 import select
 import socket
@@ -18,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from .onkyo_codes import ZONES as _ZONES
+from .onkyo_codes import NET_META_INPUTS, input_name
 
 log = logging.getLogger("dlna_emu.onkyo")
 
@@ -63,6 +66,9 @@ class OnkyoState:
     zones: Dict[str, dict] = field(default_factory=dict)
     # звук (сырые значения из ответов ресивера): tone_b, tone_t, center, sub1, sub2, dialog, optimizer, hdmi_out, cec, late_night
     sound: Dict[str, str] = field(default_factory=dict)
+    art_type: str = ""                   # NJA: тип обложки ("2" — URL, "n" — у трека нет обложки)
+    art_t: float = 0.0                   # когда пришёл последний NJA
+    nti_t: float = 0.0                   # когда пришло последнее название трека (NTI)
 
 
 def _pack_iscp(iscp_message: str) -> bytes:
@@ -347,6 +353,7 @@ class eISCP:
         # Раньше они выбрасывались — теряя NLT/NLS/NST, которые ресивер присылает чуть позже ответа на выбор пункта.
         self._late: collections.deque = collections.deque(maxlen=400)
         self._nri_info: dict = {}                 # разобранный NRI: volmax по зонам, шаг громкости, список входов
+        self._nri_mac: str = ""                   # MAC из NRI (стабильный идентификатор ресивера)
 
     # --- «хвост» сообщений ---------------------------------------------------------------------
     def late_push(self, msgs) -> None:
@@ -580,6 +587,10 @@ class eISCP:
             st.mute = arg == "01"
         elif cmd == "SLI":
             st.input = arg
+        elif cmd == "NJA":
+            st.art_type, st.art_t = arg[:1], time.time()
+        elif cmd == "NTI":
+            st.nti_t = time.time()
         elif cmd == "NST" and arg:
             st.playing = {"P": "play", "p": "pause", "S": "stop", "F": "ff", "R": "rew", "E": "end"}.get(arg[0], arg[0])
         elif cmd == "LMD" and re.fullmatch(r"[0-9A-Fa-f]{2}", arg):
@@ -734,6 +745,9 @@ class eISCP:
         return resp
 
     def _parse_nri(self, xml: str) -> None:
+        mm = re.search(r"<macaddress>\s*([0-9A-Fa-f:\-]{12,17})\s*</macaddress>", xml)
+        if mm:
+            self._nri_mac = re.sub(r"[^0-9A-Fa-f]", "", mm.group(1)).upper()
         attr = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
         volmax: Dict[str, str] = {}
         volstep: Dict[str, str] = {}
@@ -793,6 +807,109 @@ def send_wol(mac: bytes) -> int:
             except OSError as e:
                 log.debug("WOL %s:%s: %s", t, port, e)
     return sent
+
+
+class ModeStore:
+    """Режимы прослушивания, которые ресивер реально принял: результаты кнопок MOVIE / MUSIC / GAME / THX и выбор из списка.
+
+    Ресивер не сообщает, какие режимы ему доступны, поэтому список «обучается»: режим попадает в него, когда ресивер
+    подтвердил его командой LMD после нашей кнопки. Хранится в onkyo_modes.json рядом с config.yaml (переживает
+    перезапуск), отдельно для каждого ресивера (по идентификатору из поиска, иначе по модели/адресу)."""
+
+    FILE = "onkyo_modes.json"
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Dict[str, List[str]]] = {}      # папка → {ресивер: [коды]}
+        self._hosts: Dict[str, Dict[str, str]] = {}            # папка → {адрес: MAC} (после перезапуска ключ известен сразу)
+
+    def _path(self, directory: str) -> str:
+        return os.path.join(directory or ".", self.FILE)
+
+    def _load(self, directory: str) -> Dict[str, List[str]]:
+        if directory in self._cache:
+            return self._cache[directory]
+        data: Dict[str, List[str]] = {}
+        try:
+            with open(self._path(directory), "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            for k, v in (raw.get("receivers") or {}).items():
+                codes = [str(x).upper() for x in (v.get("modes") if isinstance(v, dict) else v) or []]
+                data[str(k)] = [x for x in codes if re.fullmatch(r"[0-9A-F]{2}", x)]
+            self._hosts[directory] = {str(k): str(v) for k, v in (raw.get("hosts") or {}).items()}
+        except FileNotFoundError:
+            pass
+        except Exception as e:                              # noqa: BLE001 — битый файл не должен ломать страницу
+            log.warning("onkyo_modes.json не прочитан: %s", e)
+        self._cache[directory] = data
+        return data
+
+    def _save(self, directory: str) -> None:
+        data = self._cache.get(directory) or {}
+        payload = {"version": 1, "receivers": {k: {"modes": v, "updated": int(time.time())} for k, v in data.items()},
+                   "hosts": self._hosts.get(directory, {})}
+        path = self._path(directory)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError as e:
+            log.warning("onkyo_modes.json не записан: %s", e)
+
+    def get(self, directory: str, key: str) -> List[str]:
+        with self._lock:
+            return list(self._load(directory).get(key, []))
+
+    def add(self, directory: str, key: str, code: str) -> bool:
+        code = (code or "").upper()
+        if not re.fullmatch(r"[0-9A-F]{2}", code) or not key:
+            return False
+        with self._lock:
+            lst = self._load(directory).setdefault(key, [])
+            if code in lst:
+                return False
+            lst.append(code)
+            self._save(directory)
+            return True
+
+    def host_alias(self, directory: str, host: str) -> str:
+        with self._lock:
+            self._load(directory)
+            return self._hosts.get(directory, {}).get(host, "")
+
+    def set_host(self, directory: str, host: str, key: str) -> None:
+        with self._lock:
+            self._load(directory)
+            h = self._hosts.setdefault(directory, {})
+            if h.get(host) != key:
+                h[host] = key
+                self._save(directory)
+
+    def merge(self, directory: str, key: str, legacy: List[str]) -> None:
+        """Ключ ресивера мог смениться (адрес → MAC из NRI): переносим записи старых ключей в новый."""
+        with self._lock:
+            data = self._load(directory)
+            changed = False
+            for k in legacy:
+                if k and k != key and k in data:
+                    cur = data.setdefault(key, [])
+                    for code in data.pop(k):
+                        if code not in cur:
+                            cur.append(code)
+                    changed = True
+            if changed:
+                self._save(directory)
+
+    def clear(self, directory: str, key: str) -> int:
+        with self._lock:
+            lst = self._load(directory).pop(key, [])
+            self._save(directory)
+            return len(lst)
+
+
+_MODES = ModeStore()
+_LM_GROUPS = {"movie": "MOVIE", "music": "MUSIC", "game": "GAME", "thx": "THX"}   # LMD-кнопки приложения Onkyo Controller
 
 
 class OnkyoManager:
@@ -1172,6 +1289,7 @@ def _state_dict(self, c: "eISCP") -> dict:
         "input": st.input, "input_name": input_name(st.input),
         "playing": st.playing,
         "listening": st.listening, "listening_name": listening_name(st.listening),
+        "lm_learned": [{"id": k, "text": f"{listening_name(k)} [{k}]"} for k in self.lm_learned()],
         "sleep": st.sleep, "dimmer": st.dimmer, "dimmer_name": DIMMER.get(st.dimmer or "", ""),
         "zones": zones,
         "sound": _sound_dict(st),
@@ -1221,6 +1339,8 @@ def _cmd_ext(self, c: "eISCP", name: str, arg: str) -> Optional[dict]:
     from .onkyo_codes import INPUTS, LISTENING, resolve_input
     arg = (arg or "").strip()
     send: List[str] = []
+    learn: Optional[str] = None            # "group" — запомнить итоговый режим; 2 hex — запомнить этот код, если ресивер подтвердил
+    lm_before = ""                         # режим до нажатия кнопки группы (чтобы понять, принял ли ресивер кнопку)
     m = re.fullmatch(r"z([23])_(power_on|power_off|vol_up|vol_down|vol_set|mute_toggle|mute|unmute|input)", name)
     if name == "input":
         code = resolve_input(arg)
@@ -1229,9 +1349,26 @@ def _cmd_ext(self, c: "eISCP", name: str, arg: str) -> Optional[dict]:
         send = [f"SLI{code}"]
     elif name == "listen":
         code = arg.upper()
-        if code not in LISTENING:
+        if code not in LISTENING and code not in self.lm_learned():
             return {"ok": False, "error": f"неизвестный режим прослушивания «{arg}»"}
         send = [f"LMD{code}", "LMDQSTN"]
+        learn = code
+    elif name == "lm_group":
+        # кнопки MOVIE / MUSIC / GAME / THX из приложения Onkyo: каждое нажатие переключает на следующий режим группы
+        tok = _LM_GROUPS.get(arg.lower())
+        if not tok:
+            return {"ok": False, "error": "группа режимов: movie | music | game | thx"}
+        send = [f"LMD{tok}"]               # QSTN отдельно: ресивер отвечает на него всегда и мешал бы понять, принял ли он кнопку
+        learn = "group"
+        if not c.state.listening and self._nav_lock.acquire(timeout=5):      # текущий режим ещё неизвестен — узнаём
+            try:
+                self._raw_quiet(["LMDQSTN"], wait=1.5, quiet=0.4)
+            finally:
+                self._nav_lock.release()
+        lm_before = (c.state.listening or "").upper()
+    elif name == "lm_forget":
+        n = self._lm_clear()
+        return {"ok": True, "response": f"список режимов очищен ({n})", "state": self._state_dict(c)}
     elif name == "sleep":
         try:
             mins = int(arg or 0)
@@ -1363,6 +1500,27 @@ def _cmd_ext(self, c: "eISCP", name: str, arg: str) -> Optional[dict]:
         rs = self._raw_quiet(send, wait=2.0, quiet=0.5)
     finally:
         self._nav_lock.release()
+    if learn:
+        seen = [x.lstrip("!1") for x in rs if x.lstrip("!1").startswith("LMD")]
+        cur = (c.state.listening or "").upper()
+        if learn == "group":
+            if not seen:
+                # на сообщение кнопки ответа нет: возможно, режим просто не сменился — сверяем с тем, что было
+                before = lm_before
+                if self._nav_lock.acquire(timeout=5):
+                    try:
+                        self._raw_quiet(["LMDQSTN"], wait=1.5, quiet=0.4)
+                    finally:
+                        self._nav_lock.release()
+                cur = (c.state.listening or "").upper()
+                if not cur or cur == before:
+                    return {"ok": False, "error": f"ресивер не ответил на {send[0]} и режим не изменился — эта кнопка режимов "
+                                                  f"у модели не поддерживается",
+                            "state": self._state_dict(c)}
+            if self._lm_learn(cur):
+                log.info("режим прослушивания %s добавлен в список ресивера", cur)
+        elif cur == learn and self._lm_learn(cur):
+            log.info("режим прослушивания %s добавлен в список ресивера", cur)
     return {"ok": True, "response": " ".join(rs[:4])[:120], "state": self._state_dict(c)}
 
 
@@ -1438,6 +1596,60 @@ OnkyoManager.sniff_start = sniff_start
 OnkyoManager.sniff_stop = sniff_stop
 OnkyoManager.live_state = live_state
 OnkyoManager._sniff = {}
+def _lm_key(self) -> str:
+    """Ключ ресивера для списка режимов: идентификатор из поиска (MAC), иначе MAC из NRI, иначе модель@адрес."""
+    a = self.active
+    if not a:
+        return ""
+    norm = lambda x: re.sub(r"[^0-9A-Za-z]", "", x or "").upper()
+    d = getattr(self, "state_dir", "") or "."
+    ident = norm(a.identifier)
+    mac = norm(getattr(getattr(self, "_client", None), "_nri_mac", ""))
+    for cand in (ident, mac):
+        if re.fullmatch(r"[0-9A-F]{12}", cand):
+            _MODES.set_host(d, a.host, cand)                   # запомнить «адрес → MAC» для следующего запуска
+            return cand
+    if (a.identifier or "").strip():
+        return a.identifier.strip()                            # идентификатор есть, но это не MAC — используем как есть
+    alias = _MODES.host_alias(d, a.host)                       # MAC ещё не получен (после перезапуска) — берём запомненный
+    return alias or f"{a.model or 'receiver'}@{a.host}"
+
+
+def _lm_legacy_keys(self) -> List[str]:
+    a = self.active
+    if not a:
+        return []
+    return [f"{a.model or 'receiver'}@{a.host}", f"manual@{a.host}", f"receiver@{a.host}", (a.identifier or "").strip()]
+
+
+def _lm_dir(self) -> str:
+    return getattr(self, "state_dir", "") or "."
+
+
+def lm_learned(self) -> List[str]:
+    """Коды режимов, которые ресивер уже принимал (в порядке таблицы LISTENING)."""
+    from .onkyo_codes import LISTENING
+    _MODES.merge(self._lm_dir(), self._lm_key(), self._lm_legacy_keys())
+    got = _MODES.get(self._lm_dir(), self._lm_key())
+    order = {k: i for i, k in enumerate(LISTENING)}
+    return sorted(got, key=lambda x: (order.get(x, 999), x))
+
+
+def _lm_learn(self, code: str) -> bool:
+    _MODES.merge(self._lm_dir(), self._lm_key(), self._lm_legacy_keys())
+    return _MODES.add(self._lm_dir(), self._lm_key(), code)
+
+
+def _lm_clear(self) -> int:
+    return _MODES.clear(self._lm_dir(), self._lm_key())
+
+
+OnkyoManager._lm_key = _lm_key
+OnkyoManager._lm_legacy_keys = _lm_legacy_keys
+OnkyoManager._lm_dir = _lm_dir
+OnkyoManager.lm_learned = lm_learned
+OnkyoManager._lm_learn = _lm_learn
+OnkyoManager._lm_clear = _lm_clear
 OnkyoManager._state_dict = _state_dict
 OnkyoManager._full_status = _full_status
 OnkyoManager._cmd_ext = _cmd_ext
@@ -1677,6 +1889,7 @@ def _probe_onkyo_description(host: str) -> List[str]:
         "/xml/device_description.xml",
         "/DeviceDescription.xml",
         "/dms/device_description.xml",
+        "/upnp/desc/aios_device/aios_device.xml",       # Denon / Marantz с HEOS (порт 60006)
     )
     candidates = [f"http://{host}:{port}{path}" for port in ports for path in paths]
 
@@ -2187,10 +2400,11 @@ def _pump(c, sock, timeout: float, full: bool = False) -> List[str]:
     return out
 
 
-def _raw_quiet(self, cmd: str, wait: float = 2.0, quiet: float = 0.35) -> List[str]:
+def _raw_quiet(self, cmd: str, wait: float = 2.0, quiet: float = 0.35, until=None) -> List[str]:
     """Отправить ISCP-команду и собрать ВСЕ ответы: ждём, пока ресивер «затихнет»
     (quiet секунд без новых сообщений), но не дольше wait. Если соединение оказалось
-    мёртвым (ресивер закрывает простаивающие) — переподключаемся и повторяем один раз."""
+    мёртвым (ресивер закрывает простаивающие) — переподключаемся и повторяем один раз.
+    until(out) → True: вернуть ответы сразу, не дожидаясь «тишины» (нужный ответ уже пришёл)."""
     c = self.client()
     if not c:
         return []
@@ -2222,7 +2436,8 @@ def _raw_quiet(self, cmd: str, wait: float = 2.0, quiet: float = 0.35) -> List[s
                         continue
                     msg = one if one.startswith("!") else "!1" + one
                     if not msg.endswith(chr(13)):
-                        msg += chr(13)
+                        # NLAL/NLAI — байт в байт как штатное приложение Onkyo (в перехвате команды кончаются на «\n»)
+                        msg += "\n" if msg[2:5] == "NLA" else chr(13)
                     sock.sendall(_pack_iscp(msg))
                     if len(cmds) > 1 and k < len(cmds) - 1:
                         # Small batches can go faster; large inventories keep a safer gap.
@@ -2234,10 +2449,14 @@ def _raw_quiet(self, cmd: str, wait: float = 2.0, quiet: float = 0.35) -> List[s
                     now = time.time()
                     if now - t0 >= wait or (out and now - last >= quiet):
                         break
+                    if until is not None and out and until(out):
+                        break
                     got = _pump(c, sock, min(0.15, max(0.03, wait - (now - t0))))
                     if got:
                         out.extend(got)
                         last = time.time()
+                        if until is not None and until(out):
+                            break
                 if c._rxbuf:          # хвост неполного пакета — безопаснее переоткрыть соединение
                     c._rxbuf = b""
                     try:
@@ -2284,8 +2503,8 @@ def _goto_abs(step, target: int, cur: int, total: int) -> int:
     Число раундов растёт с расстоянием (раньше было жёсткие 12×6=72 шага — длинные плейлисты не доходили);
     выходим, если курсор не двигается несколько раундов подряд."""
     stalled = 0
-    # TX-RZ30 не умеет NLA (прыжок по номеру), поэтому к пункту №43 из 60 остаётся 43 раза нажать ВНИЗ (~7 с, это и есть
-    # «перебор» на экране). Если список зацикленный (ВВЕРХ на первом пункте → последний), к пунктам из второй половины
+    # Запасной путь, когда NLA недоступна (прыжок по номеру), поэтому к пункту №43 из 60 остаётся 43 раза нажать ВНИЗ (~7 с,
+    # это и есть «перебор» на экране; TX-RZ30 NLA умеет — см. onkyo_nla). Если список зацикленный (ВВЕРХ на первом пункте → последний), к пунктам из второй половины
     # быстрее идти от конца. Проверяем одним нажатием ВВЕРХ; нет зацикливания — ничего не потеряно, идём вниз как раньше.
     if cur == 0 and total >= 20 and target > total // 2 and target > (total - target) + 3:
         rs_w = step(["NTCUP"], wait=1.0, quiet=0.3)
@@ -2362,7 +2581,10 @@ def _caps_nla(self, set_to: Optional[bool] = None) -> Optional[bool]:
             data = {}
     if set_to is None:
         rec = data.get(model) or {}
-        if "nla" in rec and time.time() - float(rec.get("ts") or 0) < 30 * 86400:
+        # «да» живёт 30 суток; «нет» — только час: перехват штатного приложения показал, что TX-RZ30 NLAL/NLAI умеет,
+        # а ложный отказ раньше запоминался надолго и навсегда отправлял навигацию в перебор курсором (NTCDOWN)
+        age = time.time() - float(rec.get("ts") or 0)
+        if "nla" in rec and age < (30 * 86400 if rec["nla"] else 3600):
             return bool(rec["nla"])
         return None
     if path and (data.get(model) or {}).get("nla") != set_to:
@@ -2448,6 +2670,24 @@ def _wait_real_lines(step, lines, rs, total_wait: float = 8.0):
     log.warning("папка осталась пустой после ожидания %.0f с (сервер не успел отдать список?)", total_wait)
     return lines, rs
 
+def _pause_before_switch(self) -> bool:
+    """Перед переключением трека ставим играющий на паузу — чтобы музыка не тянулась, пока ресивер ходит по меню.
+    Пауза только если ресивер реально играет (NSTQSTN): NTCPAUSE у части моделей — переключатель."""
+    try:
+        c = self.client()
+        if not c or c.state.power is False:
+            return False
+        rs = self._raw_quiet("NSTQSTN", wait=1.0, quiet=0.2)
+        if _nst_char(rs) != "P":
+            return False
+        self._raw_quiet("NTCPAUSE", wait=0.8, quiet=0.2)
+        log.info("перед переключением трека: пауза")
+        return True
+    except Exception:                      # noqa: BLE001 — пауза необязательна
+        log.debug("пауза перед переключением не удалась", exc_info=True)
+        return False
+
+
 def play_server_path(
     self,
     trail: List[dict],
@@ -2469,6 +2709,7 @@ def play_server_path(
         return {"ok": False, "error": "ресивер занят другой командой"}
     self._nav_busy = True
     try:
+        _pause_before_switch(self)
         return self._play_server_path_locked(trail, track, server_hint)
     finally:
         self._nav_busy = False
@@ -2567,30 +2808,50 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
 
     # 0) основной способ — NLAL/NLAI (весь список XML-ом, выбор по номеру); NLSL-навигация ниже — запасной
     nla_err = ""
-    if (not sync_only and track and time.time() >= getattr(self, "_nla_bad_until", 0.0)
-            and _caps_nla(self) is not False):
+    # NLA пробуем и для синхронизации каталога, пока она не признана неработающей (раньше при «неизвестно» синхронизация
+    # сразу шла перебором курсором, а проверка выпадала только на воспроизведение — и ложный отказ закреплялся)
+    if time.time() >= getattr(self, "_nla_bad_until", 0.0) and _caps_nla(self) is not False:
         from . import onkyo_nla
-        self._rx_pos = None                  # NLA сдвинет ресивер — прежнее положение недействительно
-        try:
-            r = onkyo_nla.navigate(self, trail, track, server_hint, _nlt_info)
-            res = _confirm_playback(step, r["info"], track.get("title"), via="MusicServer/NLA")
-            if res.get("ok") or res.get("started_then_stopped"):
-                self._nla_ok = True
-                _caps_nla(self, True)
-                return res
-            nla_err = res.get("error") or ""
-        except onkyo_nla.NlaUnsupported as e:
-            self._nla_bad_until = time.time() + 12 * 3600.0
-            _caps_nla(self, False)           # запомнить на диске: в следующий раз не тратим секунды на проверку
-            nla_err = str(e)
-            log.warning("NLA не поддерживается этим ресивером (%s) — дальше навигация NLSL/курсором", e)
-        except onkyo_nla.NlaError as e:
-            nla_err = str(e)
-            log.warning("NLA-навигация: %s — пробую NLSL/курсор", e)
-        except Exception as e:               # noqa: BLE001 — любой сбой NLA не должен ломать запасной путь
-            nla_err = str(e)
-            log.exception("NLA-навигация")
+        for _attempt in ((True, False) if use_resume else (False,)):
+            try:
+                r = onkyo_nla.navigate(self, trail, track if not sync_only else None, server_hint, _nlt_info,
+                                       use_resume=_attempt)
+                if sync_only or not track:
+                    self._nla_ok = True
+                    return {"ok": True, "synced": True}
+                res = _confirm_playback(step, r["info"], track.get("title"), via="MusicServer/NLA")
+                if res.get("ok") or res.get("started_then_stopped"):
+                    self._nla_ok = True
+                    _caps_nla(self, True)
+                    return res
+                nla_err = res.get("error") or ""
+                if not (_attempt and r.get("resumed")):
+                    break
+                log.warning("NLA от текущего места не запустил трек (%s) — повторяю с корня", nla_err)
+                self._rx_pos = None
+            except onkyo_nla.NlaUnsupported as e:
+                self._nla_bad_until = time.time() + 1800.0
+                _caps_nla(self, False)       # запомнить на диске: в следующий раз не тратим секунды на проверку
+                nla_err = str(e)
+                self._rx_pos = None
+                log.warning("NLA не поддерживается этим ресивером (%s) — дальше навигация NLSL/курсором", e)
+                break
+            except onkyo_nla.NlaError as e:
+                nla_err = str(e)
+                if _attempt and getattr(self, "_last_resumed", False):
+                    log.warning("NLA от текущего места: %s — повторяю с корня", e)
+                    self._rx_pos = None
+                    continue
+                log.warning("NLA-навигация: %s — пробую NLSL/курсор", e)
+                self._rx_pos = None
+                break
+            except Exception as e:           # noqa: BLE001 — любой сбой NLA не должен ломать запасной путь
+                nla_err = str(e)
+                self._rx_pos = None
+                log.exception("NLA-навигация")
+                break
 
+    self._last_resumed = False   # дальше — NLSL-навигация со своим «продолжением»
     state = {"base": None}      # с какого числа считает курсор ресивер (0 или 1) — выясняем по входу в папку
 
     def enter(lines: List[tuple], title: str, index: Optional[int], what: str, nlt: Optional[dict]):
@@ -2746,6 +3007,7 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
 
 
 OnkyoManager.play_server_path = play_server_path
+OnkyoManager.pause_before_switch = _pause_before_switch
 OnkyoManager._play_server_path_locked = _play_server_path_locked
 
 
@@ -2913,15 +3175,19 @@ def _now_playing_locked(self) -> dict:
         "pos": None,        # прошло секунд (по NTM)
         "dur": None,        # длительность трека, с
         "pos_age": 0.0,     # сколько секунд назад ресивер сообщил pos (для точной синхронизации караоке)
+        "power": None,      # ресивер включён (False — в режиме ожидания)
+        "input": "",        # код выбранного входа (SLI), напр. «2B» — NET, «12» — TV
+        "net_input": None,  # True — сетевой вход (есть метаданные NTI/NAT), False — другой (TV, CD, …)
     }
+    no_art = False
     try:
         rs = []
         t_ntm = 0.0
         # один заход: все QSTN пачкой и одно чтение (раньше 8 последовательных ожиданий — до ~4,4 с под замком).
         # NTM — последним: ответ приходит почти сразу после отправки, а до возврата ждём ещё «тишину» quiet.
         try:
-            rs = list(self._raw_quiet(["NSTQSTN", "NTIQSTN", "NATQSTN", "NALQSTN", "NFIQSTN",
-                                       "MVLQSTN", "AMTQSTN", "NTMQSTN"], wait=1.3, quiet=0.2) or [])
+            rs = list(self._raw_quiet(["PWRQSTN", "SLIQSTN", "NSTQSTN", "NTIQSTN", "NATQSTN", "NALQSTN",
+                                       "NFIQSTN", "MVLQSTN", "AMTQSTN", "NTMQSTN"], wait=1.3, quiet=0.2) or [])
         except Exception:
             rs = []
         t_ntm = time.time() - 0.2
@@ -2960,11 +3226,19 @@ def _now_playing_locked(self) -> dict:
                         pass
             elif r.startswith("AMT"):
                 out["mute"] = r[3:5] == "01"
-            elif r.startswith("NJA") and "http" in r:
-                # NJA2-http://...
-                i = r.find("http")
-                if i >= 0:
-                    out["cover"] = r[i:].split()[0]
+            elif r.startswith("NJA"):
+                art_type = r[3:4]
+                if "http" in r:
+                    # NJA2-http://...
+                    i = r.find("http")
+                    if i >= 0:
+                        out["cover"] = r[i:].split()[0]
+                elif art_type == "n":
+                    no_art = True            # у текущего трека обложки нет
+            elif r.startswith("PWR") and r[3:5] in ("00", "01"):
+                out["power"] = r[3:5] == "01"
+            elif r.startswith("SLI") and len(r) > 3:
+                out["input"] = r[3:].strip().upper()
         c = self.client()
         if c and c.state:
             if out["volume"] is None and c.state.volume is not None:
@@ -2973,10 +3247,22 @@ def _now_playing_locked(self) -> dict:
                 out["mute"] = c.state.mute
             if out["playing"] is None and c.state.playing:
                 out["playing"] = c.state.playing == "play"
+            if not out["input"] and c.state.input:
+                out["input"] = str(c.state.input).upper()
+            if out["power"] is None:
+                out["power"] = c.state.power
+            # ресивер уже сообщил, что у этого трека обложки нет (NJAn), и сделал это не раньше смены названия
+            if (not no_art and not out["cover"] and c.state.art_type == "n"
+                    and c.state.art_t and c.state.art_t >= c.state.nti_t - 3.0):
+                no_art = True
         if t_ntm:
             out["pos_age"] = round(max(0.0, time.time() - t_ntm), 2)
-        # fallback cover from album art cgi on receiver
-        if not out["cover"] and self.active:
+        if out["input"]:
+            out["net_input"] = out["input"] in NET_META_INPUTS
+            out["source"] = input_name(out["input"]) or out["source"]
+        # fallback cover from album art cgi on receiver (только если у трека обложка есть:
+        # иначе album_art.cgi продолжает отдавать картинку предыдущего трека)
+        if not out["cover"] and self.active and not no_art:
             out["cover"] = f"http://{self.active.host}/album_art.cgi"
     except Exception as e:
         log.debug("now_playing: %s", e)

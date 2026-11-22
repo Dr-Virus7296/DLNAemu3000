@@ -49,6 +49,10 @@ INPUTS: Dict[str, str] = {
     "80": "SOURCE",
 }
 
+# Входы, у которых есть сетевые метаданные (NTI/NAT/NAL/NJA): музыкальный сервер, интернет-радио, USB, NET, AirPlay.
+# На остальных (TV, CD, BD/DVD, Bluetooth …) «играет» внешний источник — названия трека у ресивера нет.
+NET_META_INPUTS = frozenset({"27", "28", "29", "2A", "2B", "2C", "2D"})
+
 # LMD — режим прослушивания
 LISTENING: Dict[str, str] = {
     "00": "STEREO",
@@ -92,8 +96,23 @@ LISTENING: Dict[str, str] = {
     "86": "PLII Game",
     "87": "Neural Surround",
     "88": "Neural THX",
+    "89": "Dolby Surround THX Games (PLII THX Games)",
+    "8A": "DTS Neural:X THX Games (Neo:6 THX Games)",
+    "8B": "Dolby Surround THX Music (PLII THX Music)",
+    "8C": "DTS Neural:X THX Music (Neo:6 THX Music)",
+    "8D": "Neural THX Cinema",
+    "8E": "Neural THX Music",
+    "8F": "Neural THX Games",
     "90": "PLIIz Height",
+    "91": "Neo:6 Cinema + DTS Surround Sensation",
+    "92": "Neo:6 Music + DTS Surround Sensation",
     "93": "Neural Digital Music",
+    "94": "PLIIz Height + THX Cinema",
+    "95": "PLIIz Height + THX Music",
+    "96": "PLIIz Height + THX Games",
+    "97": "PLIIz Height + THX U2/S2 Cinema",
+    "98": "PLIIz Height + THX U2/S2 Music",
+    "99": "PLIIz Height + THX U2/S2 Games",
     "FF": "Auto Surround",
 }
 

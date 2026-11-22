@@ -1747,6 +1747,12 @@ class YamahaManager:
             st = c.status()
             out.update({"volume": st.volume, "mute": st.mute, "vol_max": st.vol_max, "power": st.power,
                         "source": st.input or ""})
+            out["input"] = st.input or ""
+            if st.input:
+                out["net_input"] = str(st.input).lower() in _NETUSB_INPUTS
+                nm = next((i.get("text") for i in (st.inputs or []) if i.get("id") == st.input), "")
+                if nm:
+                    out["source"] = nm
             if st.power is False:
                 out["playing"] = False
                 return out
@@ -2023,6 +2029,146 @@ class YamahaManager:
             d = self._list(c, 0)
         raise YamahaError("не удалось вернуться в корень списка ресивера")
 
+    # ---- «короткий путь»: помним, в какой папке стоит ресивер, и идём от неё ----
+    def _y_set_pos(self, trail: List[dict]) -> None:
+        self._ypos = {"ts": time.time(), "host": self.active.host if self.active else "",
+                      "trail": [{"title": n.get("title"), "index": n.get("index")} for n in trail]}
+
+    def _y_resume(self, get, ret, l0: int, trail: List[dict]) -> Optional[int]:
+        """Ресивер уже в папке нашего сервера? → сколько папок пути уже открыто (поднялись «Назад» на лишние уровни).
+        get() → (слой, название списка); ret() — «Назад»; l0 — слой корня сервера. None — идти с корня."""
+        pos = getattr(self, "_ypos", None)
+        host = self.active.host if self.active else ""
+        if not pos or pos.get("host") != host or time.time() - pos.get("ts", 0) > 900:
+            return None
+        cur = pos.get("trail") or []
+        try:
+            layer, name = get()
+        except YamahaError:
+            return None
+        depth = layer - l0
+        if depth < 0 or depth > len(cur):
+            return None
+        if depth > 0 and name and not _title_ok(cur[depth - 1].get("title") or "", name):
+            return None
+        k = 0
+        while k < min(depth, len(trail)) and _title_ok(cur[k].get("title") or "", trail[k].get("title") or "") \
+                and (cur[k].get("index") in (None, trail[k].get("index")) or trail[k].get("index") is None):
+            k += 1
+        if depth > k:
+            for _ in range(depth - k):
+                ret()
+                time.sleep(0.3)
+            layer, name = get()
+            if layer != l0 + k:
+                return None
+            if k > 0 and name and not _title_ok(cur[k - 1].get("title") or "", name):
+                return None
+        self._y_set_pos(cur[:k])
+        log.info("yamaha: ресивер уже в «%s» — общий путь %d из %d папок", name, k, len(trail))
+        return k
+
+    def pause_before_switch(self) -> bool:
+        """Перед переключением трека — пауза, если играет (чтобы музыка не тянулась, пока ресивер ходит по меню)."""
+        try:
+            c = self.client()
+            if not c or c.proto not in ("yxc", "xml"):
+                return False
+            if c.proto == "xml":
+                pb = (c.play_info().get("playback") or "")
+            else:
+                pb = c.call("netusb/getPlayInfo").get("playback") or ""
+            if pb != "play":
+                return False
+            c.playback("pause")
+            c.state.playing = "pause"
+            log.info("yamaha: перед переключением трека — пауза")
+            return True
+        except Exception:                      # noqa: BLE001 — пауза необязательна
+            log.debug("yamaha: пауза перед переключением не удалась", exc_info=True)
+            return False
+
+    def _yxc_walk(self, c: YxcClient, trail: List[dict], track: Optional[dict], server_hint: str,
+                  sync_only: bool, use_resume: bool) -> dict:
+        self._y_resumed = False
+        k = None
+        if use_resume:
+            def get():
+                d = self._list(c, 0, wait=3.0)
+                return int(d.get("menu_layer", 0) or 0), (d.get("menu_name") or "")
+            k = self._y_resume(get, lambda: c.call("netusb/setListControl", list_id="main", type="return"), 1, trail)
+        if k is None:
+            self._ypos = None
+            self._to_root(c)
+            idx, txt, total = self._find(c, server_hint, None)
+            if idx is None:
+                return {"ok": False, "error": f"сервер «{server_hint}» не найден на ресивере (видны: {txt or 'пусто'})"}
+            self._select(c, idx, 1)
+            self._y_set_pos([])
+            k = 0
+        else:
+            self._y_resumed = True
+        layer = 1 + k
+        for i in range(k, len(trail)):
+            node = trail[i]
+            if self._sync_abort_check():
+                return {"ok": False, "aborted": True, "error": "прервано"}
+            idx, txt, total = self._find(c, node.get("title") or "", node.get("index"))
+            if idx is None:
+                return {"ok": False, "error": f"папка «{node.get('title')}» не найдена на ресивере (видны: {txt})"}
+            layer += 1
+            self._select(c, idx, layer)
+            self._y_set_pos(trail[:i + 1])
+        if sync_only or track is None:
+            return {"ok": True, "synced": True}
+        ttl = track.get("title") or ""
+        idx, txt, total = self._find(c, ttl, track.get("index"))
+        if idx is None:
+            return {"ok": False, "error": f"трек «{ttl}» не найден в папке (видны: {txt})"}
+        self._select(c, idx)
+        return self._confirm(c, ttl)
+
+    def _xml_walk(self, c: "XmlClient", trail: List[dict], track: Optional[dict], server_hint: str,
+                  sync_only: bool, use_resume: bool) -> dict:
+        tag = "SERVER"
+        self._y_resumed = False
+        k = None
+        if use_resume:
+            def get():
+                d = c.list_wait(tag, wait=4.0)
+                return int(d.get("layer") or 0), (d.get("name") or "")
+            k = self._y_resume(get, lambda: c.list_ctl("<Cursor>Return</Cursor>", tag), 2, trail)
+        if k is None:
+            self._ypos = None
+            self._x_root(c, tag)
+            pos, txt, total = self._x_find(c, tag, server_hint, None)
+            if pos is None:
+                return {"ok": False, "error": f"сервер «{server_hint}» не найден на ресивере (видны: {txt or 'пусто'})"}
+            self._x_select(c, tag, pos, 2)
+            self._y_set_pos([])
+            k = 0
+        else:
+            self._y_resumed = True
+        layer = 2 + k
+        for i in range(k, len(trail)):
+            node = trail[i]
+            if self._sync_abort_check():
+                return {"ok": False, "aborted": True, "error": "прервано"}
+            pos, txt, total = self._x_find(c, tag, node.get("title") or "", node.get("index"))
+            if pos is None:
+                return {"ok": False, "error": f"папка «{node.get('title')}» не найдена на ресивере (видны: {txt})"}
+            layer += 1
+            self._x_select(c, tag, pos, layer)
+            self._y_set_pos(trail[:i + 1])
+        if sync_only or track is None:
+            return {"ok": True, "synced": True}
+        ttl = track.get("title") or ""
+        pos, txt, total = self._x_find(c, tag, ttl, track.get("index"))
+        if pos is None:
+            return {"ok": False, "error": f"трек «{ttl}» не найден в папке (видны: {txt})"}
+        self._x_select(c, tag, pos)
+        return self._x_confirm(c, ttl)
+
     def _nav(self, trail: List[dict], track: Optional[dict], server_hint: str, sync_only: bool) -> dict:
         c = self.client()
         if not c or c.proto not in ("yxc", "xml"):
@@ -2045,31 +2191,14 @@ class YamahaManager:
             if st.input != "server":
                 c.set_input("server")
                 time.sleep(1.0)
-            d = self._to_root(c)
-            # 1) сервер
-            idx, txt, total = self._find(c, server_hint, None)
-            if idx is None:
-                return {"ok": False, "error": f"сервер «{server_hint}» не найден на ресивере (видны: {txt or 'пусто'})"}
-            layer = 1
-            self._select(c, idx, layer)
-            # 2) папки
-            for node in trail:
-                if self._sync_abort_check():
-                    return {"ok": False, "aborted": True, "error": "прервано"}
-                idx, txt, total = self._find(c, node.get("title") or "", node.get("index"))
-                if idx is None:
-                    return {"ok": False, "error": f"папка «{node.get('title')}» не найдена на ресивере (видны: {txt})"}
-                layer += 1
-                self._select(c, idx, layer)
-            if sync_only or track is None:
-                return {"ok": True, "synced": True}
-            # 3) трек
-            ttl = track.get("title") or ""
-            idx, txt, total = self._find(c, ttl, track.get("index"))
-            if idx is None:
-                return {"ok": False, "error": f"трек «{ttl}» не найден в папке (видны: {txt})"}
-            self._select(c, idx)
-            return self._confirm(c, ttl)
+            res = self._yxc_walk(c, trail, track, server_hint, sync_only, True)
+            if not res.get("ok") and getattr(self, "_y_resumed", False) and not res.get("aborted"):
+                log.warning("yamaha: путь от текущего места не удался (%s) — повторяю с корня", res.get("error"))
+                self._ypos = None
+                res = self._yxc_walk(c, trail, track, server_hint, sync_only, False)
+            if not res.get("ok"):
+                self._ypos = None
+            return res
         except _Abort:
             return {"ok": False, "aborted": True, "error": "прервано"}
         except YamahaError as e:
@@ -2157,29 +2286,14 @@ class YamahaManager:
             if (st.input or "").lower() != "server":
                 c.set_input("SERVER")
                 time.sleep(1.5)
-            tag = "SERVER"
-            self._x_root(c, tag)
-            pos, txt, total = self._x_find(c, tag, server_hint, None)
-            if pos is None:
-                return {"ok": False, "error": f"сервер «{server_hint}» не найден на ресивере (видны: {txt or 'пусто'})"}
-            layer = 2
-            self._x_select(c, tag, pos, layer)
-            for node in trail:
-                if self._sync_abort_check():
-                    return {"ok": False, "aborted": True, "error": "прервано"}
-                pos, txt, total = self._x_find(c, tag, node.get("title") or "", node.get("index"))
-                if pos is None:
-                    return {"ok": False, "error": f"папка «{node.get('title')}» не найдена на ресивере (видны: {txt})"}
-                layer += 1
-                self._x_select(c, tag, pos, layer)
-            if sync_only or track is None:
-                return {"ok": True, "synced": True}
-            ttl = track.get("title") or ""
-            pos, txt, total = self._x_find(c, tag, ttl, track.get("index"))
-            if pos is None:
-                return {"ok": False, "error": f"трек «{ttl}» не найден в папке (видны: {txt})"}
-            self._x_select(c, tag, pos)
-            return self._x_confirm(c, ttl)
+            res = self._xml_walk(c, trail, track, server_hint, sync_only, True)
+            if not res.get("ok") and getattr(self, "_y_resumed", False) and not res.get("aborted"):
+                log.warning("yamaha xml: путь от текущего места не удался (%s) — повторяю с корня", res.get("error"))
+                self._ypos = None
+                res = self._xml_walk(c, trail, track, server_hint, sync_only, False)
+            if not res.get("ok"):
+                self._ypos = None
+            return res
         except _Abort:
             return {"ok": False, "aborted": True, "error": "прервано"}
         except YamahaError as e:
@@ -2274,6 +2388,7 @@ class YamahaManager:
             return {"ok": False, "error": "ресивер занят другой командой"}
         self._nav_busy = True
         try:
+            self.pause_before_switch()
             return self._nav(trail, track, server_hint, sync_only=False)
         finally:
             self._nav_busy = False

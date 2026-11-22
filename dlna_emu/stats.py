@@ -47,6 +47,8 @@ log = logging.getLogger("dlna_emu.stats")
 MIN_SEC = 30            # по умолчанию: короче — не считаем (пропуск/проба); меняется в настройках (min_sec)
 DEFAULT_CAP = 8 * 60    # потолок «одного трека» без известной длительности
 SESSION_SWEEP = 30      # как часто закрывать «забытые» сессии, сек
+INPUT_GAP = 90          # внешний вход: если трекер молчит дольше — сессия считается законченной, сек
+INPUT_TICK_PAD = 5      # прибавка к длительности сессии входа (последний интервал опроса), сек
 
 DEFAULTS: Dict[str, object] = {
     "enabled": True,          # собирать статистику прослушивания
@@ -69,10 +71,11 @@ LIMITS = {
 }
 
 SERVICE_LABELS = {
-    "usb": "USB / файлы", "file": "USB / файлы", "local": "Локальные файлы",
+    "usb": "Локальные файлы", "file": "Локальные файлы", "local": "Локальные файлы",
     "net": "Сетевое хранилище", "yandex": "Яндекс.Музыка", "kion": "КИОН Музыка",
     "zvuk": "Звук", "deezer": "Deezer", "radio": "Радио", "drivemusic": "DriveMusic",
     "promodj": "PromoDJ", "zaycev": "Zaycev.net", "akniga": "akniga.org",
+    "input": "Входы ресивера",
 }
 _USB_LIKE = ("usb", "file", "local")
 _GENERIC_DIRS = {
@@ -287,21 +290,90 @@ _PROTECTED_ARTISTS = {"ac/dc", "simon & garfunkel", "earth, wind & fire", "hall 
                       "florence + the machine", "tyler, the creator", "crosby, stills & nash",
                       "crosby, stills, nash & young", "emerson, lake & palmer"}
 
+# Группы, в названии которых есть «и» / «&» / «,» (не связка двух исполнителей). Кроме этого списка, группой
+# считается любое «A и B» / «A & B», которое встречается больше чем в GROUP_MIN_FILES-1 файлах на USB (см. Stats).
+GROUP_MIN_FILES = 6          # «более 5 файлов»
+_STATIC_GROUPS = (
+    "Король и Шут", "Nick Cave & the Bad Seeds", "Bob Marley & the Wailers", "Tom Petty & the Heartbreakers",
+    "Echo & the Bunnymen", "Kool & the Gang", "Sly & the Family Stone", "Belle & Sebastian", "Mumford & Sons",
+    "Hootie & the Blowfish", "Marina & the Diamonds", "Prince & the Revolution", "Katrina & the Waves",
+    "Gerry & the Pacemakers", "Martha & the Vandellas", "Huey Lewis & the News", "Brooks & Dunn",
+)
+_ALIASES = {"киш": "Король и Шут"}          # сокращения → каноническое имя группы
 
-def collab_parts(artist: str) -> List[str]:
-    """«A & B», «A x B», «A feat. B», «A, B» → ['A', 'B'] (в порядке записи).
-    Если это не связка (одно имя, «AC/DC», «Simon & Garfunkel») — список из одного имени."""
-    raw = re.sub(r"\s+", " ", artist or "").strip()
-    if not raw:
-        return []
-    if raw.casefold() in _PROTECTED_ARTISTS:
-        return [raw]
+_FEAT_WORD_RE = re.compile(r"\b(?:feat|ft|featuring|vs|при\s+уч)\b\.?", re.I)
+
+
+class _GroupRegistry:
+    """Имена групп (ключ _norm → как писать) + регэксп для поиска их внутри строки исполнителя."""
+
+    def __init__(self):
+        self.disp: Dict[str, str] = {}
+        self.rx = None
+        self.dynamic: Dict[str, str] = {}
+        self.set_dynamic({})
+
+    @staticmethod
+    def _rx_for(name: str) -> str:
+        return r"\s+".join(re.escape(w) for w in name.split())
+
+    def set_dynamic(self, found: Dict[str, str]) -> bool:
+        """found: _norm → имя. True, если набор изменился."""
+        disp = {_norm(n): n for n in _STATIC_GROUPS}
+        disp.update(found)
+        changed = disp != self.disp
+        self.dynamic = dict(found)
+        self.disp = disp
+        names = sorted(disp.values(), key=len, reverse=True)
+        self.rx = re.compile(r"(?<![\w])(?:" + "|".join(self._rx_for(n) for n in names) + r")(?![\w])",
+                             re.I | re.U) if names else None
+        return changed
+
+    def canon(self, name: str) -> str:
+        k = _norm(name)
+        if k in self.disp:
+            return self.disp[k]
+        al = _ALIASES.get(k)
+        return al if al else name
+
+
+_GROUPS = _GroupRegistry()
+
+
+def _split_raw(raw: str) -> List[str]:
+    """Деление строки на участников без учёта реестра групп."""
     txt = _COLLAB_X_RE.sub(" , ", raw)
     # «/» делит только когда вокруг пробелы («A / B»): «AC/DC» остаётся целым
     txt = re.sub(r"\s+/\s+", " , ", txt)
     txt = re.sub(r"\s*(?:\bfeat\.?|\bft\.?|\bfeaturing\b|\bvs\.?|\bпри уч\.?|&|;|\bи\b)\s*", " , ", txt, flags=re.I)
     parts = [re.sub(r"\s+", " ", x).strip(" .\t") for x in txt.split(",")]
-    parts = [x for x in parts if x]
+    return [x for x in parts if x]
+
+
+def collab_parts(artist: str) -> List[str]:
+    """«A & B», «A x B», «A feat. B», «A, B» → ['A', 'B'] (в порядке записи).
+    Если это не связка (одно имя, «AC/DC», «Simon & Garfunkel», «Король и Шут») — список из одного имени.
+    Группы из реестра (_STATIC_GROUPS + имена, найденные больше чем в 5 файлах на USB) не делятся, даже внутри
+    связки: «Король и Шут feat. Ария» → ['Король и Шут', 'Ария']."""
+    raw = re.sub(r"\s+", " ", artist or "").strip()
+    if not raw:
+        return []
+    if raw.casefold() in _PROTECTED_ARTISTS:
+        return [raw]
+    whole = _GROUPS.canon(raw)
+    if whole != raw or _norm(raw) in _GROUPS.disp:
+        return [whole]
+    saved: List[str] = []
+    masked = raw
+    if _GROUPS.rx is not None:
+        def _hide(m):
+            saved.append(_GROUPS.canon(m.group(0)))
+            return f" \x01{len(saved) - 1}\x01 "
+        masked = _GROUPS.rx.sub(_hide, raw)
+    parts = []
+    for x in _split_raw(masked):
+        m = re.fullmatch(r"\x01(\d+)\x01", x.strip())
+        parts.append(saved[int(m.group(1))] if m else _GROUPS.canon(x))
     seen, out = set(), []
     for x in parts:
         k = _norm(x)
@@ -312,12 +384,9 @@ def collab_parts(artist: str) -> List[str]:
 
 
 def _primary(artist: str) -> str:
-    """Для топа берём первого из «A feat. B»: у связки одного артиста один ключ."""
-    s = sorted(split_artists(artist))
-    # сохраняем порядок появления в исходной строке
-    low = (artist or "").casefold()
-    best = min(s, key=lambda x: low.find(x) if low.find(x) >= 0 else 10 ** 6) if s else ""
-    return best
+    """Для топа берём первого из «A feat. B»: у связки одного артиста один ключ. Группа («Король и Шут») — целиком."""
+    parts = collab_parts(artist)
+    return parts[0].casefold() if parts else ""
 
 
 # ------------------------------------------------------------ учёт сессий
@@ -344,6 +413,8 @@ class Stats:
         self._old_cache: Optional[Tuple[float, List[dict]]] = None
         self._lock = threading.RLock()
         self._sessions: Dict[str, _Sess] = {}
+        # внешние входы ресивера (TV, CD, HDMI …): ip → {code, name, t0, seen}
+        self._inputs: Dict[str, dict] = {}
         self._meta: "OrderedDict[Tuple[str, str], Tuple[str, str, int]]" = OrderedDict()
         self._loaded = False
         self._last_archive = 0.0
@@ -353,6 +424,10 @@ class Stats:
         self._sweeper: Optional[threading.Thread] = None
         self._lib_index: Optional[Tuple[float, list]] = None
         self.auto_state_path = os.path.join(self.dir, "stats_auto.json")
+        self.files_getter: Optional[Callable[[], object]] = None     # FilesLibrary (корни USB)
+        self.usb_getter: Optional[Callable[[], object]] = None       # UsbIndex (если включён — быстрее обхода)
+        self._groups_ts = 0.0
+        self._groups_src = ""
         self.auto_status = ""
         self._auto_running = False
 
@@ -691,6 +766,45 @@ class Stats:
                 self._finalize(s, min(conn, s.dur) if s.dur else conn)
                 self._sessions.pop(ip, None)
 
+    # ------------------------------------------- внешние входы ресивера (TV, CD …)
+
+    def input_tick(self, ip: str, code: str, name: str) -> None:
+        """Ресивер включён и слушают внешний вход (не сеть). Вызывается периодически; пока вход тот же —
+        время копится, при смене входа предыдущий закрывается отдельной записью."""
+        if not ip or not code:
+            return
+        now = time.time()
+        with self._lock:
+            cur = self._inputs.get(ip)
+            if cur is not None and cur["code"] == code and now - cur["seen"] < INPUT_GAP:
+                cur["seen"] = now
+                cur["name"] = name or cur["name"]
+                return
+            if cur is not None:
+                self._close_input(ip)
+            if not self._settings()["enabled"]:
+                return
+            self._inputs[ip] = {"code": code, "name": name or code, "t0": now, "seen": now}
+        self._ensure_sweeper()
+
+    def input_idle(self, ip: str) -> None:
+        """Ресивер выключен / переключён на сеть / пропал из сети — закрыть сессию внешнего входа."""
+        if not ip:
+            return
+        with self._lock:
+            if ip in self._inputs:
+                self._close_input(ip)
+
+    def _close_input(self, ip: str) -> None:
+        cur = self._inputs.pop(ip, None)
+        if cur is None:
+            return
+        seconds = int(cur["seen"] - cur["t0"]) + INPUT_TICK_PAD
+        if seconds < int(self._settings().get("min_sec", MIN_SEC)):
+            return
+        self._append({"t": int(cur["t0"]), "s": seconds, "svc": "input", "id": cur["code"],
+                      "title": cur["name"], "artist": ""})
+
     def _cap(self, s: _Sess) -> float:
         return float(s.dur) if s.dur else float(DEFAULT_CAP)
 
@@ -721,6 +835,9 @@ class Stats:
     def sweep(self) -> None:
         now = time.time()
         with self._lock:
+            for ip, cur in list(self._inputs.items()):
+                if now - cur["seen"] >= INPUT_GAP:
+                    self._close_input(ip)
             for ip, s in list(self._sessions.items()):
                 if s.svc == "radio":
                     continue
@@ -756,6 +873,8 @@ class Stats:
         with self._lock:
             for s in list(self._sessions.values()):
                 self._close(s)
+            for ip in list(self._inputs):
+                self._close_input(ip)
 
     # ------------------------------------------- совместные исполнители
 
@@ -768,10 +887,82 @@ class Stats:
                 return dict(e, artist=a2 or e.get("artist", ""), title=t2 or e.get("title", ""))
         return e
 
+    def _artist_strings_usb(self) -> Tuple[Dict[str, Dict[str, int]], str]:
+        """_norm(полная строка исполнителя) → {написание: число файлов} по USB. Источник: индекс USB, иначе обход."""
+        counts: Dict[str, Dict[str, int]] = {}
+
+        def add(raw: str) -> None:
+            raw = re.sub(r"\s+", " ", raw or "").strip()
+            if not raw or _FEAT_WORD_RE.search(raw) or len(_split_raw(raw)) < 2:
+                return                              # одно имя или явное «feat.» — это не название группы
+            k = _norm(raw)
+            if k:
+                d = counts.setdefault(k, {})
+                d[raw] = d.get(raw, 0) + 1
+
+        idx = self.usb_getter() if self.usb_getter else None
+        recs = []
+        if idx is not None:
+            try:
+                with idx._lock:
+                    recs = list(getattr(idx, "_files", {}).values())
+            except Exception:                         # noqa: BLE001
+                recs = []
+        if recs:
+            for rec in recs:
+                add(str(rec.get("a") or ""))
+            return counts, "индекс USB"
+        files = self.files_getter() if self.files_getter else None
+        if files is None:
+            return counts, ""
+        from .files_lib import AUDIO_EXT
+        n = 0
+        for root in list(getattr(files, "roots", []) or []):
+            for dirpath, dirnames, filenames in os.walk(str(root)):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for fn in filenames:
+                    if fn.startswith(".") or os.path.splitext(fn)[1].lower() not in AUDIO_EXT:
+                        continue
+                    p = os.path.join(dirpath, fn)
+                    add(display_artist(os.path.splitext(fn)[0], p))
+                    n += 1
+                    if n >= 30000:
+                        return counts, "обход USB"
+        return counts, "обход USB"
+
+    def _refresh_groups(self, force: bool = False) -> None:
+        """Группы вида «Король и Шут»: строка исполнителя, которая выглядит как связка, но встречается больше чем
+        в 5 файлах на USB, — это один исполнитель. Индекс USB пересчитываем раз в 5 минут, обход диска — раз в 6 часов."""
+        now = time.time()
+        ttl = 6 * 3600 if self._groups_src == "обход USB" else 300
+        if not force and self._groups_ts and now - self._groups_ts < ttl:
+            return
+        self._groups_ts = now
+        try:
+            counts, src = self._artist_strings_usb()
+        except Exception as e:                        # noqa: BLE001
+            log.debug("группы исполнителей: %s", e)
+            return
+        self._groups_src = src
+        found: Dict[str, str] = {}
+        for k, spellings in counts.items():
+            if sum(spellings.values()) >= GROUP_MIN_FILES:
+                found[k] = max(spellings, key=spellings.get)
+        if _GROUPS.set_dynamic(found):
+            self._score_cache = None
+            if found:
+                log.info("статистика: исполнитель-группа (>%d файлов на USB): %s", GROUP_MIN_FILES - 1,
+                         ", ".join(sorted(found.values())[:20]))
+
+    def groups_info(self) -> List[str]:
+        """Имена групп, которые статистика считает одним исполнителем (для отладки/отображения)."""
+        return sorted({*_STATIC_GROUPS, *_GROUPS.dynamic.values()})
+
     def _artist_scores(self) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, str]]:
         """По ВСЕЙ базе: solo[имя] — прослушивания, где исполнитель указан один;
         seen[имя] — во скольких прослушиваниях он вообще встречается (в т.ч. в связках);
         disp[имя] — как его писать. Кэш на минуту."""
+        self._refresh_groups()
         now = time.time()
         c = getattr(self, "_score_cache", None)
         if c and now - c[0] < 60:
@@ -872,10 +1063,13 @@ class Stats:
             return "radio"
         if svc == "akniga":
             return "books"
+        if svc.startswith("input"):
+            return "input"
         return "music"
 
     def summary(self, top_artists: int = 20, top_tracks: int = 50, year: Optional[int] = None,
                 month: str = "") -> dict:
+        self._refresh_groups()
         ev = self.events_month(month) if month else self.events()
         excl = self._settings()["exclude_dirs"]
         if excl:
@@ -884,7 +1078,7 @@ class Stats:
         ev = [self._with_usb_meta(e) for e in ev]
         canon = self._artist_resolver()
         lt = time.localtime
-        total = music = radio = books = 0
+        total = music = radio = books = inputs = 0
         by_svc: Dict[str, dict] = {}
         artists: Dict[str, dict] = {}
         tracks: Dict[str, dict] = {}
@@ -899,6 +1093,10 @@ class Stats:
         for e in ev:
             sec = int(e.get("s") or 0)
             svc = str(e.get("svc") or "")
+            if svc in ("file", "local"):          # USB / файлы / локальные — один источник в статистике
+                svc = "usb"
+            if svc == "input":                    # внешний вход ресивера: каждый вход — своя «площадка»
+                svc = "input:" + str(e.get("title") or e.get("id") or "?")
             cat = self._category(svc)
             tm = lt(int(e["t"]))
             years.add(tm.tm_year)
@@ -907,6 +1105,8 @@ class Stats:
                 radio += sec
             elif cat == "books":
                 books += sec
+            elif cat == "input":
+                inputs += sec
             else:
                 music += sec
             b = by_svc.setdefault(svc, {"svc": svc, "sec": 0, "plays": 0})
@@ -933,6 +1133,8 @@ class Stats:
                 if e.get("url"):
                     st["url"] = e["url"]
                 continue
+            if cat == "input":                    # у внешнего входа нет исполнителей и треков
+                continue
             art = (e.get("artist") or "").strip()
             if art:
                 k, art_name = canon(art)
@@ -958,16 +1160,18 @@ class Stats:
 
         svc_rows = sorted(by_svc.values(), key=lambda x: (-x["sec"], -x["plays"]))
         for m in months.values():
-            m["top_svc"] = max(m["svc"], key=m["svc"].get) if m["svc"] else ""
+            _ms = {k: v for k, v in m["svc"].items() if self._category(k) != "input"} or m["svc"]
+            m["top_svc"] = max(_ms, key=_ms.get) if _ms else ""
         month_rows = sorted(months.values(), key=lambda x: x["month"], reverse=True)
         st_rows = sorted(stations.values(), key=lambda x: (-x["sec"], -x["sessions"]))
         ytop_a = top_of(ysum["artists"], 1)
         ytop_t = top_of(ysum["tracks"], 1)
         return {
-            "total": total, "music": music, "radio": radio, "books": books, "plays": len(ev),
+            "total": total, "music": music, "radio": radio, "books": books, "inputs": inputs, "plays": len(ev),
             # «любимая площадка» — среди музыкальных; радио/книги — только если больше ничего нет
             "top_service": next((r for r in svc_rows if self._category(r["svc"]) == "music"),
-                                svc_rows[0] if svc_rows else None),
+                                next((r for r in svc_rows if self._category(r["svc"]) != "input"),
+                                     svc_rows[0] if svc_rows else None)),
             "services": svc_rows,
             "artists": top_of(artists, top_artists),
             "tracks": top_of(tracks, top_tracks),
@@ -976,7 +1180,8 @@ class Stats:
             "year": year, "years": sorted(years | {cur_year}, reverse=True),
             "year_sum": {
                 "sec": ysum["sec"], "plays": ysum["plays"],
-                "top_service": max(ysum["svc"], key=ysum["svc"].get) if ysum["svc"] else "",
+                "top_service": (max(_ys, key=_ys.get) if (_ys := ({k: v for k, v in ysum["svc"].items()
+                                if self._category(k) != "input"} or ysum["svc"])) else ""),
                 "top_artist": ytop_a[0] if ytop_a else None,
                 "top_track": ytop_t[0] if ytop_t else None,
                 "months": [ymonths[i] for i in range(1, 13)],
@@ -1058,7 +1263,7 @@ class Stats:
         ranked = sorted(score, key=lambda p: (-score[p][0], -score[p][1], first_rank[p]))
         chosen: List[str] = ranked[: st["auto_max"]]
         # порядок: исполнители не идут подряд
-        arts = [split_artists(display_artist(os.path.basename(p), p)) for p in chosen]
+        arts = [{x.casefold() for x in collab_parts(display_artist(os.path.basename(p), p))} for p in chosen]
         order = smart_shuffle(arts)
         ordered = [chosen[k] for k in order]
         title = st["auto_title"]

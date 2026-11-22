@@ -461,7 +461,7 @@ class DownloadManager:
         rec = man.get(os.path.basename(path))
         if rec is None or size == rec:
             return True
-        return tagger.is_tagged(path)
+        return tagger.has_marker(path)             # маркер любой версии: файл дописан целиком нашей программой
 
     _AUDIO_EXT = ("flac", "mp3", "m4a", "ogg", "wav")
     _NUM_PREFIX = re.compile(r"^\d{1,4}\.\s+(.*)$")
@@ -723,7 +723,8 @@ class DownloadManager:
         """Вшивает теги и обложку 500x500 (если ещё не вшиты). Сбой тегов не считается сбоем загрузки."""
         try:
             if tagger.is_tagged(path):
-                return
+                return                                      # теги текущей версии уже вшиты
+            old_ver = tagger.marker_version(path)           # '' — тегов нет; иначе — обновляем теги без перекачки
             meta, cover = tagger.collect(site, tid, self._get_client(site), hints)
             if not meta.get("title") and not meta.get("artist"):
                 with self._clock:
@@ -734,7 +735,8 @@ class DownloadManager:
                 self._man_set(os.path.dirname(path), os.path.basename(path), os.path.getsize(path))
                 with self._clock:
                     job["tagged"] += 1
-                log.info("теги вшиты%s: %s", "" if cover else " (без обложки)", os.path.basename(path))
+                log.info("теги %s%s: %s", "обновлены (были v%s)" % old_ver if old_ver else "вшиты",
+                         "" if cover else ", без обложки", os.path.basename(path))
         except Exception as e:                              # noqa: BLE001
             with self._clock:
                 job["tagfail"] += 1

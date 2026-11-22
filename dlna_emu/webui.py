@@ -15,7 +15,7 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 log = logging.getLogger("dlna_emu.webui")
 
@@ -328,6 +328,13 @@ details.settings-spoiler[open]>summary::before{transform:rotate(90deg)}
 details.settings-spoiler[open]>summary{border-bottom:1px solid var(--line);color:var(--text)}
 details.settings-spoiler .settings-body{padding:8px 22px 20px;max-width:100%;box-sizing:border-box}
 details.settings-spoiler .settings-body label{margin-top:12px}
+details.settings-spoiler .settings-nest{padding-top:16px}
+details.settings-spoiler .settings-nest details.settings-spoiler{background:var(--card2);box-shadow:none}
+.settings-link{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 22px;margin-bottom:16px;
+  background:var(--card2);border:1px solid var(--line);border-radius:16px;text-decoration:none;color:var(--muted);
+  font-size:12px;font-weight:600;font-family:var(--mono);letter-spacing:.16em;text-transform:uppercase}
+.settings-link:hover{color:var(--text);border-color:var(--line2)}
+.settings-link i{font-style:normal;font-size:18px;letter-spacing:0}
 .dev-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
 .dev-row:last-child{border-bottom:none}
 .dev-art{width:56px;height:56px;border-radius:10px;object-fit:cover;background:var(--card2);border:1px solid var(--line2);flex:none}
@@ -533,6 +540,8 @@ _ICONS = {
     "radiohist": '<path d=\"M3 12a9 9 0 109-9 9 9 0 00-6.4 2.6L3 8\"/><path d=\"M3 3v5h5M12 7v5l3 2\"/>',
     "onkyo": '<path d="M4 8h16v8H4z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/><path d="M2 12h2M20 12h2"/>',
     "yamaha": '<path d="M4 8h16v8H4z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/><path d="M2 12h2M20 12h2"/>',
+    "pioneer": '<path d="M4 8h16v8H4z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/><path d="M2 12h2M20 12h2"/>',
+    "denon": '<path d="M4 8h16v8H4z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/><path d="M2 12h2M20 12h2"/>',
     "browse": '<path d="M3 7h18M3 12h18M3 17h12"/>',
     "player": '<circle cx="12" cy="12" r="9"/><path d="M10 8.6l5.4 3.4-5.4 3.4z"/>',
 }
@@ -541,24 +550,23 @@ _NAV = [
     ("Обзор", [("status", "/", "Статус")]),
     ("Музыка", [
         ("search", "/search", "Поиск"),
-        ("browse", "/browse", "Каталоги"),
-        ("radio", "/radio", "Радио"),
-        ("radiohist", "/radio-history", "История эфира"),
+        ("radiohist", "/radio-history", "Ротация радио"),
         ("stats", "/stats", "Статистика"),
-        ("usb", "/usb", "Плейлисты USB"),
         ("favorites", "/favorites", "Избранное"),
         ("current", "/current", "Текущие плейлисты"),
     ]),
-    ("Ресивер", [("player", "/player", "Сейчас играет"), ("onkyo", "/onkyo", "Onkyo / eISCP"),
-                 ("yamaha", "/yamaha", "Yamaha / YXC")]),
+    ("Ресивер", [("player", "/player", "Воспроизведение"), ("onkyo", "/onkyo", "Onkyo / eISCP"),
+                 ("yamaha", "/yamaha", "Yamaha / YXC"), ("pioneer", "/pioneer", "Pioneer (старые)"),
+                 ("denon", "/denon", "Denon / Marantz")]),
     ("Система", [("settings", "/settings", "Настройки"), ("logs", "/logs", "Консоль")]),
 ]
 
 _EYEBROW = {
-    "status": "Обзор", "settings": "Конфигурация", "radio": "Источники",
+    "status": "Обзор", "settings": "Конфигурация", "radio": "Конфигурация",
     "stats": "Музыка", "radiohist": "Музыка", "usb": "Источники", "search": "Источники",
     "favorites": "Библиотека", "current": "Библиотека", "logs": "Система",
-    "onkyo": "Ресивер", "yamaha": "Ресивер", "browse": "Музыка", "player": "Ресивер",
+    "onkyo": "Ресивер", "yamaha": "Ресивер", "pioneer": "Ресивер", "denon": "Ресивер", "browse": "Ресивер",
+    "player": "Ресивер",
 }
 
 _PAGE_JS = """
@@ -679,7 +687,50 @@ def _svg(name: str) -> str:
     )
 
 
-def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
+_EMBED_CSS = """
+body.embed{background:var(--card);min-height:0}
+body.embed main{max-width:none;margin:0;padding:16px 18px 28px}
+body.embed .card{background:transparent;border:0;box-shadow:none;padding:0;border-radius:0}
+body.embed .b-wrap{max-width:none}
+"""
+
+
+# страница каталога в iframe грузится долго, пока ресивер открывает папку: сообщаем родителю («Воспроизведение»),
+# чтобы он показал спиннер и уведомление (клик по ссылке/папке/▶ или отправка формы)
+_EMBED_LOADING_JS = ("<script>(function(){var s=false;function go(){if(s)return;s=true;"
+                     "try{parent.postMessage('rx-loading',location.origin);}catch(e){}}"
+                     "document.addEventListener('click',function(e){if(e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey)return;"
+                     "var a=e.target.closest&&e.target.closest('a[href]');if(!a||a.target||a.hasAttribute('download'))return;"
+                     "var h=a.getAttribute('href')||'';if(h.charAt(0)==='#'||/^javascript:/i.test(h))return;go();});"
+                     "document.addEventListener('submit',function(e){if(!e.defaultPrevented)go();});"
+                     "window.addEventListener('pageshow',function(){s=false;});})();</script>")
+
+
+def _embed_doc(title: str, body: str, flash_html: str, flash: str) -> bytes:
+    """Каталог внутри вкладки «Каталоги» страницы «Воспроизведение»: без меню, шапки и нижнего плеера."""
+    # после успешного ▶ сообщаем родительской странице — пусть сразу обновит «что играет»
+    notify = ("<script>try{parent.postMessage('rx-played',location.origin);}catch(e){}</script>"
+              if (flash or "").startswith("▶") else "")
+    doc = f"""<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>{html.escape(title)}</title>
+<script>{_THEME_BOOT}</script>
+<style>{_CSS}{_EMBED_CSS}</style>
+</head>
+<body class="embed">
+<main>{flash_html}{body}</main>
+{notify}
+{_EMBED_LOADING_JS}
+</body>
+</html>"""
+    return doc.encode("utf-8")
+
+
+def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool = False) -> bytes:
     if active == "search":
         try:
             body = _inject_rx_buttons(body)
@@ -692,23 +743,25 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
     else:
         flash_html = ""
 
+    if embed:
+        return _embed_doc(title, body, flash_html, flash)
+
     nav_html = []
     rx_online = _receiver_online()
     eiscp_on = _eiscp_enabled()
     for grp, items in _NAV:
         vis = [it for it in items
-               if not (it[0] in ("browse", "player") and not eiscp_on)   # «Каталоги» прячет JS, пока ресивер не в сети
+               if not (it[0] == "player" and not eiscp_on)               # «Воспроизведение» — только при включённом управлении
                and not (it[0] == "onkyo" and not _brand_on("onkyo"))      # разделы ресивера — только если марка включена
-               and not (it[0] == "yamaha" and not _brand_on("yamaha"))]
+               and not (it[0] == "yamaha" and not _brand_on("yamaha"))
+               and not (it[0] == "pioneer" and not _brand_on("pioneer"))
+               and not (it[0] == "denon" and not _brand_on("denon"))]
         if not vis:
             continue
         nav_html.append(f'<div class="navgrp">{html.escape(grp)}</div>')
         for key, href, label in vis:
             on = " active" if active == key else ""
-            extra = ""
-            if key == "browse":
-                extra = ' id="nav-browse"' + ("" if rx_online or active == "browse" else ' style="display:none"')
-            nav_html.append(f'<a class="nav{on}" href="{href}"{extra}>{_svg(key)}<span>{html.escape(label)}</span></a>')
+            nav_html.append(f'<a class="nav{on}" href="{href}">{_svg(key)}<span>{html.escape(label)}</span></a>')
     nav_s = "".join(nav_html)
 
     try:
@@ -720,7 +773,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
     except Exception:
         announce, dlna_port, srv_name = "", 8200, "DLNA-emu"
     srv_addr = f"{announce}:{dlna_port}" if announce else f":{dlna_port}"
-    eyebrow = _EYEBROW.get(active, "DLNA-emu")
+    eyebrow = _EYEBROW.get(active, "DLNA emu 3000")
 
     player_html = ""
     if eiscp_on and active != "player":
@@ -758,7 +811,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>{html.escape(title)} — DLNA-emu</title>
+<title>{html.escape(title)} — DLNA emu 3000</title>
 <script>{_THEME_BOOT}</script>
 <style>{_CSS}</style>
 </head>
@@ -766,7 +819,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
 <aside class="side" id="side">
   <div class="brand">
     <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="10" width="3.2" height="4" rx="1.6"/><rect x="8.2" y="6" width="3.2" height="12" rx="1.6"/><rect x="13.4" y="3" width="3.2" height="18" rx="1.6"/><rect x="18.6" y="8" width="2.4" height="8" rx="1.2"/></svg></div>
-    <div><div class="bname">DLNA·emu</div><div class="bsub">media server</div></div>
+    <div><div class="bname">DLNA emu 3000</div><div class="bsub">media server</div></div>
   </div>
   <nav>{nav_s}</nav>
   <div class="side-foot">
@@ -840,7 +893,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
   window.addEventListener('resize',function(){{var e=$('np-title');if(e)setMq('np-title',e._t);}});
 
   /* ---- обложка в реальном времени ---- */
-  var curKey='', keyV='', curCover='', wanted='', host='', srvSig='', polling=false, lastPoll=0;
+  var curKey='', keyV='', curCover='', coverKey='', wanted='', host='', srvSig='', polling=false, lastPoll=0;
   function hash(s){{var h=0;for(var i=0;i<s.length;i++){{h=(h*31+s.charCodeAt(i))|0;}}return (h>>>0).toString(36);}}
   function withV(u,v){{return u+(u.indexOf('?')<0?'?':'&')+'v='+v;}}
   function showCover(url){{
@@ -851,11 +904,12 @@ def _page(title: str, body: str, flash: str = "", active: str = "") -> bytes:
     var im=new Image(); im.referrerPolicy='no-referrer';
     im.onload=function(){{
       if(url!==wanted)return;                          // за это время пришла более новая
-      curCover=url; art.src=url; art.style.display='block'; if(tile)tile.style.display='none';
+      curCover=url; coverKey=curKey; art.src=url; art.style.display='block'; if(tile)tile.style.display='none';
     }};
     im.onerror=function(){{
       if(url!==wanted)return; wanted='';
-      if(!curCover){{art.style.display='none';if(tile)tile.style.display='';}}
+      /* у нового трека обложки нет — картинку прошлого трека не держим */
+      if(!curCover||coverKey!==curKey){{curCover='';art.style.display='none';if(tile)tile.style.display='';}}
     }};
     im.src=url;
   }}
@@ -1223,6 +1277,16 @@ def _search_save_item(tree, site: str, form: dict):
     return added
 
 
+def _pause_current(mgr) -> None:
+    """Играющий трек — на паузу перед запуском другого (любой ресивер; сбой не мешает запуску)."""
+    try:
+        fn = getattr(mgr, "pause_before_switch", None)
+        if fn:
+            fn()
+    except Exception:                      # noqa: BLE001
+        log.debug("pause_before_switch", exc_info=True)
+
+
 def _play_on_receiver(mgr, parent: str, title: str, url: str, idx, trail_json: str = "",
                      allow_upnp: bool = True, via: str = "") -> dict:
     """Запустить трек на ресивере: UPnP-push (если можно), затем меню Music Server по пути папок каталога.
@@ -1230,6 +1294,7 @@ def _play_on_receiver(mgr, parent: str, title: str, url: str, idx, trail_json: s
     res: dict = {"ok": False}
     # 1) UPnP-push (часть моделей). Если ресивер недавно отказал — не тратим секунды зря.
     if allow_upnp and url.startswith("http") and time.time() >= getattr(mgr, "_upnp_skip_until", 0):
+        _pause_current(mgr)
         try:
             res = mgr.play_url(url, title=title)
         except Exception as e:
@@ -1336,6 +1401,7 @@ def _dl_ctl(payload: dict, what: Optional[list] = None) -> str:
     return (f'<span class="dl-ctl">{sel}<button type="button" class="small ghost" data-dl="{data}"{dis}>{label}</button></span>')
 
 
+_COVER_SITES = ("yandex", "kion", "zvuk", "deezer", "drivemusic", "promodj", "zaycev")
 _STREAM_ID_RE = re.compile(r"/stream/([a-z_]+)/(?:a\d+/)?([^/?#]+)")
 
 
@@ -1464,6 +1530,7 @@ def _folder_play_fallback(mgr, row, title: str, res: dict, out: dict) -> dict:
     ссылке (UPnP). Список «Далее» при этом известен: он запомнен при открытии папки."""
     try:
         if row[4].startswith("http"):
+            _pause_current(mgr)
             alt = mgr.play_url(row[4], title=row[3] or title)
             if alt.get("ok"):
                 log.info("search/play: папку запустить не вышло (%s) — играет одиночный трек", res.get("error"))
@@ -1631,6 +1698,7 @@ def _search_play(form: dict) -> dict:
         parent, idx, row = fp
         res = _play_on_receiver(mgr, parent, row[3], row[4], idx, allow_upnp=False)
         if not res.get("ok") and row[4].startswith("http"):
+            _pause_current(mgr)
             alt = mgr.play_url(row[4], title=row[3])          # запасной путь: только первый трек
             if alt.get("ok"):
                 return {"ok": True, "title": title, "note": "играет только первый трек (ресивер не принял папку)"}
@@ -1704,6 +1772,7 @@ def _play_net_track(key: str) -> dict:
         menu_first = bool(via) and idx is not None      # папка из веб-поиска: как при ▶ — через меню, чтобы дальше шёл список
         if (url.startswith("http") and not menu_first
                 and time.time() >= getattr(mgr, "_upnp_skip_until", 0)):
+            _pause_current(mgr)
             try:
                 res = mgr.play_url(url, title=title)
             except Exception as e:   # noqa: BLE001
@@ -1727,6 +1796,7 @@ def _play_net_track(key: str) -> dict:
                 res = {"ok": False, "error": str(e)}
         if not res.get("ok") and menu_first and url.startswith("http"):
             try:                                          # меню не вышло — хотя бы ссылкой
+                _pause_current(mgr)
                 res = mgr.play_url(url, title=title)
             except Exception as e:   # noqa: BLE001
                 res = {"ok": False, "error": str(e)}
@@ -1803,6 +1873,32 @@ def _untranslit(d):
         return d
 
 
+# Последний «снимок» ответа /api/nowplaying. Страница «Воспроизведение» кладёт его в HTML и рисуется мгновенно,
+# не дожидаясь опроса ресивера (до ~1,5 с); живой опрос идёт сразу следом и всё исправляет.
+_NP_CACHE: Dict[str, Any] = {"d": None, "t": 0.0}
+_NP_CACHE_MAX_AGE = 30.0
+
+
+def _np_remember(d: dict) -> None:
+    try:
+        if d and d.get("online") and not d.get("busy") and d.get("title"):
+            _NP_CACHE["d"], _NP_CACHE["t"] = dict(d), time.time()
+    except Exception:
+        pass
+
+
+def _np_snapshot() -> dict | None:
+    """Свежий снимок для первой отрисовки; позиция трека сдвинута на прошедшее время, если он играл."""
+    d, t = _NP_CACHE.get("d"), float(_NP_CACHE.get("t") or 0.0)
+    age = time.time() - t
+    if not d or age > _NP_CACHE_MAX_AGE:
+        return None
+    d = dict(d)
+    d["pos_age"] = float(d.get("pos_age") or 0.0) + (age if d.get("playing") is True else 0.0)
+    d["snapshot"] = True
+    return d
+
+
 def _enrich_now_cover(d: dict) -> dict:
     """Если ресивер играет трек с нашего DLNA-сервера — берём обложку, которую знает сервер
     (она точно соответствует треку и известна сразу при старте потока), а не album_art.cgi ресивера.
@@ -1811,7 +1907,7 @@ def _enrich_now_cover(d: dict) -> dict:
     (ресивер ещё показывает прошлый трек, онлайн-сервис подписал трек иначе, ресивер взял
     следующий трек вперёд) — ищем трек с таким названием в списках этого ресивера."""
     try:
-        if not d or not d.get("online") or d.get("busy"):
+        if not d or not d.get("online") or d.get("busy") or d.get("other_input"):
             return d
         host = d.get("host") or ""
         rt = _norm_title(d.get("title") or "")
@@ -1864,6 +1960,60 @@ def _enrich_now_cover(d: dict) -> dict:
     return d
 
 
+_YEAR_CACHE: Dict[Any, Any] = {}
+
+
+def _file_tag_year(path: str):
+    """(год, название) из тегов файла; кэш по пути и времени изменения. Год — первые 4 цифры тега даты."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return "", ""
+    hit = _YEAR_CACHE.get(key)
+    if hit is not None:
+        return hit
+    year = title = ""
+    try:
+        from . import tagedit
+        f = tagedit.read_fields(path)
+        m = re.match(r"\s*(\d{4})", str(f.get("date") or ""))
+        year = m.group(1) if m else ""
+        title = str(f.get("title") or "")
+    except Exception:
+        log.debug("year tag read", exc_info=True)
+    if len(_YEAR_CACHE) > 256:
+        _YEAR_CACHE.clear()
+    _YEAR_CACHE[key] = (year, title)
+    return year, title
+
+
+def _enrich_now_year(d: dict) -> dict:
+    """Год выпуска текущего трека — из тегов файла, который сервер сейчас отдаёт ресиверу
+    (локальные файлы и треки, подменённые файлом с накопителя). Кладём в d["year"]."""
+    try:
+        if not d or not d.get("online") or d.get("busy") or d.get("other_input"):
+            return d
+        host = d.get("host") or ""
+        if not host:
+            return d
+        from .server import get_active_clients
+        cl = next((c for c in get_active_clients() if c.get("ip") == host), None)
+        path = (cl or {}).get("path") or ""
+        if not path or not os.path.isfile(path):
+            return d
+        year, ttl = _file_tag_year(path)
+        if not year:
+            return d
+        rt = _norm_title(d.get("title") or "")
+        tt = _norm_title(ttl or cl.get("title") or "")
+        if len(rt) >= 3 and tt and not (rt in tt or tt in rt):
+            return d                                  # ресивер ещё показывает прошлый трек
+        d["year"] = year
+    except Exception:
+        log.debug("enrich year", exc_info=True)
+    return d
+
+
 def _dlna_cover_url(rel: str) -> str:
     """Префикс обложки хостом DLNA-порта (веб и DLNA могут быть на разных портах)."""
     if not rel:
@@ -1894,7 +2044,7 @@ _MONTHS_NOM = ["Январь", "Февраль", "Март", "Апрель", "М
 _MONTHS_SHORT = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"]
 
 _SVC_LABELS = {
-    "usb": "USB / файлы", "file": "USB / файлы", "local": "Локальные файлы",
+    "usb": "Локальные файлы", "file": "Локальные файлы", "local": "Локальные файлы",
     "net": "Сетевое хранилище", "yandex": "Яндекс.Музыка", "kion": "КИОН Музыка",
     "zvuk": "Звук", "deezer": "Deezer", "radio": "Радио", "drivemusic": "DriveMusic",
     "promodj": "PromoDJ", "zaycev": "Zaycev.net", "akniga": "akniga.org",
@@ -1902,6 +2052,8 @@ _SVC_LABELS = {
 
 
 def _svc_label(svc: str) -> str:
+    if svc and svc.startswith("input:"):
+        return "Вход: " + (svc[6:] or "?")
     return _SVC_LABELS.get(svc, svc or "?")
 
 
@@ -1984,8 +2136,13 @@ def _stats_body(year: int = 0, flash_extra: str = "", month: str = "") -> str:
   <div class="stat"><div class="stat-k">Радио</div><div class="stat-v">{esc(_fmt_total(d['radio']))}</div><div class="stat-s">интернет-потоки</div></div>
   <div class="stat"><div class="stat-k">Любимая площадка</div><div class="stat-v">{esc(top_svc)}</div><div class="stat-s">{esc(top_svc_s)}</div></div>
 </div>"""
+    _extra = []
     if d["books"]:
-        cards += f'<p class="muted" style="margin:-6px 0 14px">Аудиокниги: {esc(_fmt_total(d["books"]))}</p>'
+        _extra.append(f'Аудиокниги: {esc(_fmt_total(d["books"]))}')
+    if d.get("inputs"):
+        _extra.append(f'Другие входы ресивера (TV и т. п.): {esc(_fmt_total(d["inputs"]))}')
+    if _extra:
+        cards += f'<p class="muted" style="margin:-6px 0 14px">{" · ".join(_extra)}</p>'
 
     # --- площадки ---
     rows = []
@@ -2141,7 +2298,7 @@ def _stats_body(year: int = 0, flash_extra: str = "", month: str = "") -> str:
     <p class="muted" style="font-size:12.5px">В плейлист попадают файлы с USB — ваши самые часто прослушиваемые треки по статистике
       (прослушивания трека на разных площадках и на флешке складываются; если трека со стриминга нет на флешке, он пропускается).
       Берутся только прослушанные треки, а не все песни топ-исполнителей; количество ограничено «Макс. треков».
-      Порядок перемешан так, чтобы исполнители не шли подряд. Плейлист появится в «Плейлисты USB» и на ресивере.</p>
+      Порядок перемешан так, чтобы исполнители не шли подряд. Плейлист появится в «Локальные плейлисты» и на ресивере.</p>
     <p class="muted" style="font-size:12.5px;margin-top:0">Состояние: {auto_status}</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap">
       <button type="submit">Сохранить</button>
@@ -2178,7 +2335,7 @@ def _stats_body(year: int = 0, flash_extra: str = "", month: str = "") -> str:
             + radio_card + settings_card + exclude_card + flash_extra)
 
 
-# ---------- История эфира ----------
+# ---------- Ротация радио (бывш. «История эфира») ----------
 
 def _radiohist_settings() -> dict:
     return _stats_settings()
@@ -2223,7 +2380,7 @@ def _radio_cur_station(host: str):
 
 
 def _radio_now_data(host: str) -> dict:
-    """Вкладка плеера «История эфира»: что играет и что звучало раньше на текущей станции."""
+    """Вкладка плеера «Ротация радио»: что играет и что звучало раньше на текущей станции."""
     from . import stats as _st
     from . import radio_proxy
     pid, idx, stn = _radio_cur_station(host)
@@ -2260,7 +2417,7 @@ def _radio_stations_data(host: str) -> dict:
 
 
 def _radio_play_station(pid: str, idx: int) -> dict:
-    """Включить станцию из каталога «Радио» на ресивере через меню NET → сервер → Radio → плейлист → станция (как ▶ в «Каталогах»)."""
+    """Включить станцию из каталога «Радио» на ресивере через меню NET → сервер → Radio → плейлист → станция (как ▶ во вкладке «Каталоги» страницы «Воспроизведение»)."""
     tree = _STATE.get("tree")
     radio = _STATE.get("radio")
     mgr = _rx().manager
@@ -2274,7 +2431,7 @@ def _radio_play_station(pid: str, idx: int) -> dict:
     if not _PLAY_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "ресивер ещё выполняет предыдущую команду — подождите пару секунд"}
     try:
-        # только через меню ресивера (как ▶ в «Каталогах»): позиция станции в плейлисте = её индекс
+        # только через меню ресивера (как ▶ во вкладке «Каталоги» страницы «Воспроизведение»): позиция станции в плейлисте = её индекс
         parent_id = f"radio:{pid}"
         chain = _trail_chain(tree, parent_id, "")
         if not chain:
@@ -2296,7 +2453,7 @@ def _radio_play_station(pid: str, idx: int) -> dict:
 
 
 def _api_search_tracks(site: str, q: str) -> dict:
-    """Мини-поиск на странице «Сейчас играет»: треки на ОДНОЙ площадке (той, откуда играет текущий трек)."""
+    """Мини-поиск на странице «Воспроизведение»: треки на ОДНОЙ площадке (той, откуда играет текущий трек)."""
     site = (site or "").lower()
     q = (q or "").strip()
     if site not in _SAVED_ROOT:
@@ -2577,7 +2734,7 @@ def _service_card() -> str:
 <div class="card">
   <h2>Служба</h2>
   <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-    <form method="POST" action="/restart" onsubmit="return confirm('Перезапустить службу DLNA-emu?')" style="margin:0">
+    <form method="POST" action="/restart" onsubmit="return confirm('Перезапустить службу DLNA emu 3000?')" style="margin:0">
       <button type="submit" class="ghost">Перезапустить службу</button>
     </form>
     <span class="muted" style="font-size:12.5px">Полный перезапуск (как stop + start в SSH); панель пропадёт на несколько секунд.</span>
@@ -2935,6 +3092,16 @@ def _settings_body(flash: str = "") -> str:
     _ud = usb_cfg.get("dirs") or []
     usb_dirs_text = _ud if isinstance(_ud, str) else "\n".join(str(x) for x in _ud if x)
     web = cfg.get("web") or {}
+    _pio_v = (cfg.get("remote_control") or {}).get("pioneer_max_db")
+    pio_max_db = "0" if _pio_v in (None, "") else str(_pio_v)
+    _den_v = (cfg.get("remote_control") or {}).get("denon_max_db")
+    den_max_db = "0" if _den_v in (None, "") else str(_den_v)
+    from .pioneer_codes import GENERATIONS as _PG
+    _pio_g = str((cfg.get("remote_control") or {}).get("pioneer_generation") or "all").upper()
+    pio_gen_options = '<option value="all"%s>Все поколения (FY11–FY16)</option>' % (" selected" if _pio_g not in _PG else "")
+    pio_gen_options += "".join(
+        '<option value="%s"%s>%s · модели %s</option>' % (k, " selected" if k == _pio_g else "", k, v["models"])
+        for k, v in _PG.items())
     files = cfg.get("files") or {}
     covers = cfg.get("covers") or {}
     trace = cfg.get("trace") or {}
@@ -3043,7 +3210,7 @@ def _settings_body(flash: str = "") -> str:
   <summary>Удалённое управление</summary>
   <div class="settings-body">
   <details class="settings-spoiler">
-    <summary>Onkyo / Integra / Pioneer — eISCP</summary>
+    <summary>Onkyo / Integra / Pioneer (2016 и новее) — eISCP</summary>
     <div class="settings-body">
       {_chk("rc_eiscp", "Включить", _brand_on("onkyo"))}
       {_chk("rc_eiscp_sync", "Синхронизировать каталоги с ресивером", _sync_flag("sync", "onkyo"))}
@@ -3052,7 +3219,8 @@ def _settings_body(flash: str = "") -> str:
         <summary>Подробнее</summary>
         <div class="settings-body">
           <p class="muted" style="font-size:12.5px;margin:6px 0">eISCP, TCP 60128. Поиск ресивера — UDP broadcast раз в 45 с.
-          Синхронизация работает, если ресивер включён и стоит на входе NET.</p>
+          Синхронизация работает, если ресивер включён и стоит на входе NET. Протокол используют Onkyo, Integra
+          и Pioneer 2016 года и новее; у более старых Pioneer другой протокол — см. блок ниже.</p>
         </div>
       </details>
     </div>
@@ -3073,11 +3241,94 @@ def _settings_body(flash: str = "") -> str:
       </details>
     </div>
   </details>
+  <details class="settings-spoiler">
+    <summary>Pioneer (старые, 2010–2015) — AVR IP &amp; RS-232</summary>
+    <div class="settings-body">
+      {_chk("rc_pioneer", "Включить", _brand_on("pioneer"))}
+      <label>Предел громкости, дБ (главная зона)</label>
+      <input name="rc_pioneer_max_db" type="number" min="-60" max="12" step="0.5"
+             value="{html.escape(pio_max_db)}">
+      <label>Поколение ресивера (списки входов и режимов)</label>
+      <select name="rc_pioneer_gen">{pio_gen_options}</select>
+      <p class="muted" style="font-size:12.5px;margin:6px 0"><b>Протокол:</b> Pioneer «AVR IP &amp; RS-232» — текстовые
+      команды по TCP, порт 8102 (на части моделей 23), команда заканчивается CR; ресивер сам присылает
+      изменения. <b>Годы:</b> актуален для сетевых ресиверов Pioneer примерно <b>2010–2015</b> — в приложении
+      Pioneer iControlAV5 это поколения FY11–FY16. Модели 2016 года (FY17: VSX-831, SC-LX501/901 и новее)
+      общаются по eISCP, как Onkyo, — для них включайте блок выше. Соответствие FY и лет приблизительное; более
+      ранние модели 2009–2010 по сторонним описаниям тоже используют этот протокол.
+      <b>Поколение</b> нужно, чтобы списки входов и режимов совпадали с вашей моделью (например, EXTENDED STEREO — код
+      0112 у FY11–FY15 и 0041 у FY16); если не знаете — оставьте «Все».</p>
+      <details class="settings-spoiler">
+        <summary>Подробнее</summary>
+        <div class="settings-body">
+          <p class="muted" style="font-size:12.5px;margin:6px 0">Питание, громкость (дБ), mute, вход, режим прослушивания,
+          зоны 2 и 3, дисплей, произвольная команда и <b>каталоги NET / USB самого ресивера</b>: просмотр папок
+          (Media Server, Internet Radio, Favorites, USB), запуск треков, пауза, переход, повтор (протокол списков
+          взят у программы AVRPioRemote). Кнопка «▶ Играть на ресивере» в каталогах эмулятора работает и для такого
+          ресивера: эмулятор сам переключает вход на Media Server, находит свой сервер по имени из настроек
+          («Имя сервера»), проходит по тем же папкам и запускает трек. Автоматической синхронизации экрана
+          ресивера с каталогом (как у Onkyo) нет.
+          Включите на ресивере «Network Standby» — иначе из режима ожидания его не включить. Ресивер принимает
+          одно соединение: закройте приложение Pioneer (iControlAV) и telnet. Поиск — SSDP раз в 45 с,
+          либо IP вручную на странице «Pioneer (старые)». Предел громкости защищает слух: громкость выше
+          него эмулятор не выставит (по умолчанию 0 дБ).</p>
+        </div>
+      </details>
+    </div>
+  </details>
+  <details class="settings-spoiler">
+    <summary>Denon / Marantz — AVR control protocol (telnet)</summary>
+    <div class="settings-body">
+      {_chk("rc_denon", "Включить", _brand_on("denon"))}
+      <label>Предел громкости, дБ (главная зона)</label>
+      <input name="rc_denon_max_db" type="number" min="-60" max="18" step="0.5"
+             value="{html.escape(den_max_db)}">
+      <p class="muted" style="font-size:12.5px;margin:6px 0"><b>Протокол:</b> текстовый «Denon AVR control protocol» —
+      команды по TCP (telnet), порт 23, команда заканчивается CR; ресивер сам присылает изменения. Подходит для
+      сетевых ресиверов Denon серий AVR / AVR-X и Marantz SR / NR. <b>HEOS-API не используется</b> — только
+      классическое управление и DLNA.</p>
+      <details class="settings-spoiler">
+        <summary>Подробнее</summary>
+        <div class="settings-body">
+          <p class="muted" style="font-size:12.5px;margin:6px 0">Питание (PW / ZM), громкость (дБ), mute, вход,
+          режим звука, зоны 2 и 3, произвольная команда. Набор команд — как в проектах AVRControl, DenonRemote и
+          Denon_AVR-Remote. Кнопка «▶ Играть на ресивере» в каталогах эмулятора включает ресивер (PWON, ZMON) и
+          запускает трек по DLNA через UPnP-рендерер ресивера (AVTransport); пауза, стоп и переход — тоже через него.
+          Меню самого ресивера не используется.
+          Включите на ресивере «Network Standby» — иначе из режима ожидания его не включить. Ресивер принимает
+          мало telnet-соединений: закройте приложение Denon (AVR Remote / HEOS) и другие telnet-клиенты. Поиск —
+          SSDP раз в 45 с, либо IP вручную на странице «Denon / Marantz». Предел громкости защищает слух:
+          громкость выше него эмулятор не выставит (по умолчанию 0 дБ, максимум +18 дБ).</p>
+        </div>
+      </details>
+    </div>
+  </details>
   </div>
 </details>
 
 
+<a class="settings-link" href="/radio"><span>Радио</span><i>›</i></a>
+
 <details class="settings-spoiler">
+  <summary>Настройка локального хранилища</summary>
+  <div class="settings-body settings-nest">
+    <a class="settings-link" href="/usb"><span>Локальные плейлисты</span><i>›</i></a>
+    <details class="settings-spoiler">
+  <summary>Локальные файлы</summary>
+  <div class="settings-body">
+<label>Корни (по одному пути на строку)</label>
+  <textarea name="files_roots" rows="3"
+            placeholder="/tmp/mnt&#10;/tmp/mnt/6EE7-47CC">{html.escape(roots_text)}</textarea>
+  <p class="muted" style="margin-top:4px;font-size:12px">
+    Обычно достаточно <code>/tmp/mnt</code>. Подпапки подхватываются автоматически.
+  </p>
+  <p class="muted" style="margin-top:8px;font-size:12px">
+    Папка с плейлистами (<code>playlists_folder</code>) и создание плейлистов — в пункте
+    <a href="/usb" style="color:var(--acc)">Локальные плейлисты</a> выше.
+  </p>
+  </div>
+</details>
+    <details class="settings-spoiler">
   <summary>Загрузки</summary>
   <div class="settings-body">
     <label style="margin-top:0">Папка для сохранения треков</label>
@@ -3096,12 +3347,26 @@ def _settings_body(flash: str = "") -> str:
     </details>
   </div>
 </details>
-
-<details class="settings-spoiler">
-  <summary>Синхронизация с USB</summary>
+    <details class="settings-spoiler">
+  <summary>Синхронизация</summary>
   <div class="settings-body">
-    {_chk("usb_enabled", "Играть трек с USB, если он там есть (вместо стриминга)", _b(usb_cfg.get('enabled')))}
-    <label>Папки для базы треков (по одной в строке; пусто — корни USB из раздела «Файлы»)</label>
+    <p class="muted" style="font-size:13px;line-height:1.5;margin:6px 0 4px">
+      <b style="color:var(--text)">Что это.</b> Синхронизация сопоставляет треки веб-стримингов (Deezer, Яндекс.Музыка, Звук, КИОН,
+      DriveMusic, Zaycev) с вашими файлами на накопителе. Когда вы запускаете трек из стриминга, эмулятор ищет его в базе накопителя,
+      и если он там есть — отдаёт ресиверу файл с накопителя вместо потока: качество и скорость как у локального файла, интернет не нужен.
+      Если трека на накопителе нет — играет обычный стриминг.</p>
+    <p class="muted" style="font-size:13px;line-height:1.5;margin:6px 0 4px">
+      <b style="color:var(--text)">Как работает.</b> Эмулятор по расписанию обходит указанные папки и запоминает теги и размеры файлов
+      (читает только изменившиеся папки). Трек считается тем же, если совпали исполнитель и название. Ресивер о подмене не знает,
+      а в «Воспроизведении» видно «Играет с USB». Подробные правила сопоставления — в «Подробнее» ниже.</p>
+    <p class="muted" style="font-size:13px;line-height:1.5;margin:6px 0 4px">
+      <b style="color:var(--text)">Быстрый поиск.</b> Пока синхронизация включена, поиск по локальным файлам во вкладке «Воспроизведение»
+      идёт по этой же базе — без обхода накопителя. Если в базе ничего не нашлось (например, файл только что добавили и база не
+      обновилась), поиск работает как обычно — по папкам. Выключена синхронизация — всегда обычный поиск.</p>
+  </div>
+  <div class="settings-body">
+    {_chk("usb_enabled", "Включить синхронизацию: играть трек с накопителя, если он там есть (вместо стриминга), и искать по локальным файлам через базу", _b(usb_cfg.get('enabled')))}
+    <label>Папки для базы треков (по одной в строке; пусто — корни из «Локальных файлов»)</label>
     <textarea name="usb_dirs" rows="3" placeholder="/tmp/mnt/USB/Music">{html.escape(usb_dirs_text)}</textarea>
     <label>Как часто проверять накопитель, минут (1–1440)</label>
     <input type="number" name="usb_interval" min="1" max="1440" value="{int(usb_cfg.get('interval_min') or 15)}" style="max-width:150px">
@@ -3127,6 +3392,10 @@ def _settings_body(flash: str = "") -> str:
     </details>
   </div>
 </details>
+  </div>
+</details>
+
+
 <script>
 (function(){{
   function st(){{fetch('/api/usb_sync',{{cache:'no-store'}}).then(function(r){{return r.json();}}).then(function(j){{
@@ -3393,21 +3662,7 @@ def _settings_body(flash: str = "") -> str:
 </details>
 
 
-<details class="settings-spoiler">
-  <summary>USB / файлы</summary>
-  <div class="settings-body">
-<label>Корни (по одному пути на строку)</label>
-  <textarea name="files_roots" rows="3"
-            placeholder="/tmp/mnt&#10;/tmp/mnt/6EE7-47CC">{html.escape(roots_text)}</textarea>
-  <p class="muted" style="margin-top:4px;font-size:12px">
-    Обычно достаточно <code>/tmp/mnt</code>. Подпапки подхватываются автоматически.
-  </p>
-  <p class="muted" style="margin-top:8px;font-size:12px">
-    Папка с плейлистами (<code>playlists_folder</code>) и создание плейлистов — в разделе
-    <a href="/usb" style="color:var(--acc)">Плейлисты USB</a>.
-  </p>
-  </div>
-</details>
+
 
 
 <details class="settings-spoiler">
@@ -3643,7 +3898,7 @@ def _usb_body(flash: str = "", edit_pid: str = "", new: bool = False) -> str:
 
     if files is None or not (files.roots or files.playlist_folders):
         return folder_card + """
-<div class="card"><p class="muted">Корни USB не заданы. Укажите их в «Настройки → USB / файлы»
+<div class="card"><p class="muted">Корни USB не заданы. Укажите их в «Настройки → Локальные файлы»
 (обычно <code>/tmp/mnt</code>), затем вернитесь сюда.</p></div>"""
 
     import json as _json
@@ -3728,8 +3983,8 @@ def _usb_body(flash: str = "", edit_pid: str = "", new: bool = False) -> str:
     )
     return f"""
 <div class="card">
-  <h2>Плейлисты USB</h2>
-  <p class="muted" style="margin-top:0">На ресивере: «Плейлисты (USB)». Собирайте музыку с накопителя в плейлисты —
+  <h2>Локальные плейлисты</h2>
+  <p class="muted" style="margin-top:0">На ресивере: «Локальные плейлисты». Собирайте музыку с накопителя в плейлисты —
   отмечая файлы и целые каталоги.</p>
   <p><a class="btn" href="/usb?new=1">➕ Создать плейлист</a></p>
   {table}
@@ -5396,6 +5651,8 @@ _OK_CSS = """
 .okpad button.acc{background:var(--acc);color:var(--acc-fg);border-color:var(--acc);font-weight:700}
 .okpad button:active{transform:scale(.96)}
 .okpad.five{grid-template-columns:repeat(5,minmax(0,1fr));max-width:420px}
+.okpad.two{grid-template-columns:repeat(2,minmax(0,1fr));max-width:360px}
+.okpad.four{grid-template-columns:repeat(4,minmax(0,1fr));max-width:420px}
 .okzone{margin-top:6px;border-top:1px solid var(--line)}
 .okzone h4{margin:12px 0 0;font-size:14px}
 .oklog{width:100%}.oklog td{padding:6px 8px;font-family:var(--mono);font-size:12px;word-break:break-all}
@@ -5460,7 +5717,7 @@ _OK_JS = r"""
     txt('ok-play', s.playing || '—');
     txt('ok-vol2', (s.volume === null || s.volume === undefined) ? '—' : String(s.volume));
     seg('seg-mute', s.mute === null || s.mute === undefined ? null : !!s.mute);
-    setSel('sel-input', s.input); setSel('sel-listen', s.listening); setSel('sel-dimmer', s.dimmer);
+    setSel('sel-input', s.input); fillLm(s); setSel('sel-dimmer', s.dimmer);
     txt('ok-sleep', s.sleep ? (s.sleep + ' мин') : 'выкл.');
     var sn = s.sound || {};
     ['bass', 'treble', 'dialog', 'vocal'].forEach(function (k) {
@@ -5492,6 +5749,23 @@ _OK_JS = r"""
     }
   }
   function msg(t) { var m = $('oc-msg'); if (m) m.textContent = t || ''; }
+  function fillLm(s) {
+    // список режимов прослушивания «обучается»: в нём только режимы, которые ресивер уже принял
+    var e = $('sel-listen'); if (!e) return;
+    var items = s.lm_learned || [];
+    var sig = items.map(function (i) { return i.id; }).join('|');
+    if (e.getAttribute('data-sig') !== sig) {
+      var h = '<option value="" disabled>' + (items.length ? '— выберите режим —' : '— нажмите MOVIE / MUSIC / GAME / THX —') + '</option>';
+      e.innerHTML = h + items.map(function (i) {
+        var t = document.createElement('div'); t.textContent = i.text;
+        return '<option value="' + i.id + '">' + t.innerHTML + '</option>';
+      }).join('');
+      e.setAttribute('data-sig', sig);
+    }
+    if (!fresh('sel-listen') || document.activeElement === e) return;
+    var cur = s.listening ? String(s.listening).toUpperCase() : '';
+    e.value = items.some(function (i) { return i.id === cur; }) ? cur : '';
+  }
   var pending = 0;
   window.oc = function (cmd, arg, key) {
     if (key) touch(key);
@@ -5509,6 +5783,9 @@ _OK_JS = r"""
       .then(function (d) { pending--; return d; });
   };
   window.ocSel = function (el, cmd) { touch(el.id); oc(cmd, el.value, el.id); };
+  window.ocLmForget = function () {
+    if (confirm('Очистить список режимов этого ресивера? Он заполнится заново по мере нажатия кнопок MOVIE / MUSIC / GAME / THX.')) oc('lm_forget');
+  };
   window.ocRng = function (el, cmd) { touch(el.id); oc(cmd, el.value, el.id); };
   window.ocStep = function (key, cmd, delta, lo, hi) {
     var cur = (S.sound || {})[key];
@@ -5722,8 +5999,8 @@ def _onkyo_body(flash: str = "") -> str:
     <p class="muted" style="margin:0 0 10px">Кнопки сетевого меню и плеера ресивера (вход NET / USB, Music Server). Нажатия уходят сразу.</p>
     <div class="okpad">
       {k("TOP", "TOP MENU")}{k("MENU", "MENU")}{k("DISPLAY", "DISPLAY")}
-      {k("LEFT", "‹")}{k("UP", "▲")}{k("RIGHT", "›")}
-      {k("SETUP", "SETUP")}{k("SELECT", "ENTER", "acc")}{k("RETURN", "↩ RETURN")}
+      {k("SETUP", "SETUP")}{k("UP", "▲")}{k("RETURN", "↩ RETURN")}
+      {k("LEFT", "‹")}{k("SELECT", "ENTER", "acc")}{k("RIGHT", "›")}
       {k("MEMORY", "★ MEMORY")}{k("DOWN", "▼")}{o("QUICK", "QUICK MENU")}
     </div>
     <div class="okpad five">
@@ -5814,11 +6091,23 @@ def _onkyo_body(flash: str = "") -> str:
                     '<button type="button" onclick="oc(\'sleep\',document.getElementById(\'sleep-in\').value)">Применить</button>'
                     '<span class="muted">сейчас: <b id="ok-sleep">—</b></span>')
 
+    lm_block = (
+        row("Режимы прослушивания",
+            b("lm_group", "MOVIE", "", "movie") + b("lm_group", "MUSIC", "", "music")
+            + b("lm_group", "GAME", "", "game") + b("lm_group", "THX", "", "thx"))
+        + row("Список режимов",
+              '<select id="sel-listen" onchange="ocSel(this,\'listen\')"></select>'
+              '<button type="button" class="ghost" onclick="ocLmForget()" title="Очистить список этого ресивера">Сбросить</button>')
+        + '<div class="muted" style="font-size:12.5px;margin:-4px 0 6px">Как в приложении Onkyo: каждое нажатие кнопки переключает '
+          'на следующий режим группы. Ресивер сам не сообщает, какие режимы ему доступны, поэтому список пуст, '
+          'пока вы их не пролистаете: режим, который ресивер принял, запоминается (даже после перезапуска) и '
+          'потом включается из списка сразу.</div>')
+
     ext_card = f"""
 <div class="card">
   <h3 style="margin:0 0 8px">Расширенное управление</h3>
   {select("Источник", "input", "input", _INP)}
-  {select("Режим прослушивания", "listen", "listen", _LM)}
+  {lm_block}
   {sleep_row}
   {select("Яркость дисплея", "dimmer", "dimmer", _DIM, False)}
   {zone("2")}{zone("3")}
@@ -5876,22 +6165,27 @@ def _flag(v, default: bool = False) -> bool:
 
 
 def _brand_on(brand: str) -> bool:
-    """Включено ли управление этой маркой (remote_control.eiscp — Onkyo, remote_control.yamaha — Yamaha)."""
-    return _flag((_cfg().get("remote_control") or {}).get("yamaha" if brand == "yamaha" else "eiscp"))
+    """Включено ли управление этой маркой (remote_control.eiscp — Onkyo, .yamaha — Yamaha, .pioneer — старые Pioneer,
+    .denon — Denon / Marantz)."""
+    key = {"yamaha": "yamaha", "pioneer": "pioneer", "denon": "denon"}.get(brand, "eiscp")
+    return _flag((_cfg().get("remote_control") or {}).get(key))
+
+
+_BRANDS = ("onkyo", "yamaha", "pioneer", "denon")
 
 
 def _eiscp_enabled() -> bool:
     """Включено ли управление ресивером вообще (любая марка). По умолчанию выключено."""
-    return _brand_on("onkyo") or _brand_on("yamaha")
+    return any(_brand_on(b) for b in _BRANDS)
 
 
 def _rx_brand() -> str:
     """Какой ресивер обслуживает текущий запрос: раздел из URL (/yamaha, /onkyo), иначе единственная
     включённая марка, а если включены обе — та, чей ресивер сейчас в сети (Onkyo приоритетнее)."""
     ov = getattr(_REQ, "brand", None)
-    if ov in ("onkyo", "yamaha") and _brand_on(ov):
+    if ov in _BRANDS and _brand_on(ov):
         return ov
-    on = [b for b in ("onkyo", "yamaha") if _brand_on(b)]
+    on = [b for b in _BRANDS if _brand_on(b)]
     if len(on) == 1:
         return on[0]
     for b in on:
@@ -5905,7 +6199,11 @@ def _rx_brand() -> str:
 
 
 def _rx_module(brand: str):
-    if brand == "yamaha":
+    if brand == "pioneer":
+        from . import pioneer as _m
+    elif brand == "denon":
+        from . import denon as _m
+    elif brand == "yamaha":
         from . import yamaha as _m
     else:
         from . import onkyo as _m
@@ -5919,6 +6217,12 @@ def _rx():
 
 def _rx_page(flash: str = "") -> bytes:
     """Страница ресивера текущей марки (после discover/select/cmd)."""
+    if _rx_brand() == "pioneer":
+        from .pioneer_page import pioneer_body
+        return _page("Pioneer (старые модели)", pioneer_body(), flash=flash, active="pioneer")
+    if _rx_brand() == "denon":
+        from .denon_page import denon_body
+        return _page("Denon / Marantz", denon_body(), flash=flash, active="denon")
     if _rx_brand() == "yamaha":
         from .yamaha_page import yamaha_body
         return _page("Yamaha / YXC", yamaha_body(), flash=flash, active="yamaha")
@@ -5926,9 +6230,10 @@ def _rx_page(flash: str = "") -> bytes:
 
 
 def _sync_flag(suffix: str, brand: str = "") -> bool:
-    """Опции каталога «sync» / «sync_wait» отдельно для каждой марки (eiscp_* и yamaha_*). По умолчанию включены."""
+    """Опции каталога «sync» / «sync_wait» отдельно для каждой марки (eiscp_*, yamaha_*, denon_*). По умолчанию включены."""
     b = brand or _rx_brand()
-    return _flag((_cfg().get("remote_control") or {}).get(("yamaha_" if b == "yamaha" else "eiscp_") + suffix), True)
+    prefix = {"yamaha": "yamaha_", "denon": "denon_"}.get(b, "eiscp_")
+    return _flag((_cfg().get("remote_control") or {}).get(prefix + suffix), True)
 
 
 def _eiscp_sync_wait_enabled() -> bool:
@@ -5949,10 +6254,31 @@ def _eiscp_disabled_card() -> str:
     )
 
 
+def _pioneer_apply_cfg(mgr) -> None:
+    """Мягкий предел громкости старых Pioneer (дБ) из remote_control.pioneer_max_db."""
+    try:
+        v = (_cfg().get("remote_control") or {}).get("pioneer_max_db")
+        mgr.max_db = max(-60.0, min(12.0, float(v))) if v not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        mgr.max_db = 0.0
+    from .pioneer_codes import GENERATIONS
+    g = str((_cfg().get("remote_control") or {}).get("pioneer_generation") or "all").upper()
+    mgr.generation = g if g in GENERATIONS else "all"
+
+
+def _denon_apply_cfg(mgr) -> None:
+    """Мягкий предел громкости Denon / Marantz (дБ) из remote_control.denon_max_db (0 дБ = MV80, максимум +18)."""
+    try:
+        v = (_cfg().get("remote_control") or {}).get("denon_max_db")
+        mgr.max_db = max(-60.0, min(18.0, float(v))) if v not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        mgr.max_db = 0.0
+
+
 def _apply_remote_control() -> None:
     """Применить настройки без перезапуска: для каждой включённой марки запустить поиск ресивера,
     для выключенной (если уже запускалась) — остановить и закрыть соединение."""
-    for name in ("onkyo", "yamaha"):
+    for name in _BRANDS:
         on = _brand_on(name)
         if not on and "dlna_emu." + name not in sys.modules:
             continue                             # эту марку не запускали — останавливать нечего
@@ -5962,7 +6288,12 @@ def _apply_remote_control() -> None:
             log.warning("remote_control %s: %s", name, e)
             continue
         if on:
+            _start_input_stats()
             mgr.announce_ip = _STATE.get("announce_ip") or ""
+            if name == "pioneer":
+                _pioneer_apply_cfg(mgr)
+            elif name == "denon":
+                _denon_apply_cfg(mgr)
             t = getattr(mgr, "_auto_thread", None)
             if t is not None and t.is_alive() and mgr._auto_stop.is_set():
                 t.join(6.0)                      # предыдущий поток ещё завершается
@@ -5975,6 +6306,110 @@ def _apply_remote_control() -> None:
                     c.close()
                 except Exception:
                     pass
+
+
+def _apply_input_state(d: dict) -> dict:
+    """Ресивер в режиме ожидания или выбран не сетевой вход (TV, CD, HDMI …): метаданных трека нет,
+    а то, что ещё лежит в кэше (название/обложка прошлого трека), показывать нельзя — показываем вход."""
+    try:
+        if not d or not d.get("online") or d.get("busy"):
+            return d
+        if d.get("power") is False:
+            label = "Ресивер выключен"
+        elif d.get("net_input") is False:
+            label = d.get("source") or d.get("input") or "Внешний вход"
+        else:
+            return d
+        d.update({
+            "title": label, "artist": "", "album": "", "cover": "", "quality": "",
+            "playing": None, "stream": True, "pos": None, "dur": None,
+            "repeat": None, "shuffle": None, "other_input": True,
+        })
+        d.pop("cover_src", None)
+        d.pop("cover_why", None)
+    except Exception:
+        log.debug("apply input state", exc_info=True)
+    return d
+
+
+def _rx_input_snapshot(name: str):
+    """(host, power, код входа, название входа, сетевой ли вход) по кэшу соединения; без запросов к ресиверу
+    (кроме Yamaha, у которой состояние читается по HTTP). None — ресивер не выбран / не в сети."""
+    mod = sys.modules.get("dlna_emu." + name)
+    mgr = getattr(mod, "manager", None) if mod is not None else None
+    if mgr is None or not getattr(mgr, "active", None) or not mgr.is_online():
+        return None
+    c = mgr.client()
+    if c is None:
+        return None
+    host = mgr.active.host
+    if name == "yamaha":
+        try:
+            c.status()
+        except Exception:
+            pass
+        st = c.state
+        code = str(st.input or "")
+        nm = next((i.get("text") for i in (st.inputs or []) if i.get("id") == code), "") or code
+        return host, st.power, code, nm, (code.lower() in mod._NETUSB_INPUTS) if code else None
+    if name == "onkyo":
+        from .onkyo_codes import NET_META_INPUTS, input_name
+        code = str(c.state.input or "").upper()
+        return host, c.state.power, code, input_name(code), (code in NET_META_INPUTS) if code else None
+    d = mgr._state_dict(c)
+    code = str(d.get("input") or "")
+    if name == "denon":
+        from .denon_codes import NET_INPUT_NAMES
+        net = (code.upper() in NET_INPUT_NAMES) if code else None
+    else:
+        from .pioneer_codes import NET_INPUT_CODES
+        net = (code in NET_INPUT_CODES) if code else None
+    return host, d.get("power"), code, d.get("input_name") or code, net
+
+
+_INPUT_STATS_STARTED = False
+INPUT_STATS_SEC = 10.0
+
+
+def _input_stats_loop() -> None:
+    """Статистика: пока ресивер включён и выбран не сетевой вход (TV, CD, …), копим время этого входа."""
+    while True:
+        time.sleep(INPUT_STATS_SEC)
+        try:
+            from . import stats as _stats
+            S = _stats.get_stats()
+            if S is None:
+                continue
+            for name in _BRANDS:
+                if not _brand_on(name):
+                    continue
+                snap = None
+                try:
+                    snap = _rx_input_snapshot(name)
+                except Exception:
+                    log.debug("input stats %s", name, exc_info=True)
+                if snap is None:
+                    mod = sys.modules.get("dlna_emu." + name)
+                    mgr = getattr(mod, "manager", None) if mod is not None else None
+                    act = getattr(mgr, "active", None)
+                    if act is not None:
+                        S.input_idle(act.host)       # ресивер пропал из сети — сессию закрываем
+                    continue
+                host, power, code, nm, net = snap
+                if power is True and net is False and code:
+                    S.input_tick(host, code, nm)
+                else:
+                    S.input_idle(host)
+        except Exception:
+            log.debug("input stats loop", exc_info=True)
+
+
+def _start_input_stats() -> None:
+    global _INPUT_STATS_STARTED
+    if _INPUT_STATS_STARTED:
+        return
+    _INPUT_STATS_STARTED = True
+    threading.Thread(target=_input_stats_loop, name="input-stats", daemon=True).start()
 
 
 def _receiver_online() -> bool:
@@ -6019,10 +6454,29 @@ def _parse_didl(xml: str) -> list:
 
 
 
+def _didl_arts(xml: str) -> Dict[str, str]:
+    """DIDL-Lite → {id: albumArtURI} для строк, у которых обложка есть."""
+    import xml.etree.ElementTree as ET
+    out: Dict[str, str] = {}
+    try:
+        root = ET.fromstring(xml or "<x/>")
+    except ET.ParseError:
+        return out
+    for el in root:
+        art = ""
+        for ch in el:
+            if ch.tag.rsplit("}", 1)[-1] == "albumArtURI":
+                art = (ch.text or "").strip()
+                break
+        if art and el.get("id"):
+            out[el.get("id")] = art
+    return out
+
+
 def _trail_from_parent(parent: str, title: str = "", idx=None):
     """Восстановить trail для play, если _BROWSE_TREE не знает путь.
 
-    files:/tmp/mnt/.../EDM/Album  →  Файлы (USB) / EDM / Album
+    files:/tmp/mnt/.../EDM/Album  →  Локальные файлы / EDM / Album
     radio:xxx                     →  Radio / …
     zvuk:current:…                →  Звук / * Текущий плейлист / …
     yandex:current:…              →  Яндекс.Музыка / * Текущий плейлист / …
@@ -6032,13 +6486,13 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
     if parent.startswith("files:") or parent == "files":
         from urllib.parse import unquote as _uq
         rel = _uq(parent[6:]) if parent.startswith("files:") else ""      # id папки — URL-кодированный абсолютный путь
-        trail = [{"title": "Файлы (USB)", "index": None}]
+        trail = [{"title": "Локальные файлы", "index": None}]
         files_ = getattr(_STATE.get("tree"), "files", None)
         roots_ = [os.path.normpath(str(r)) for r in (getattr(files_, "roots", None) or [])]
         rel_n = os.path.normpath(rel) if rel else ""
         root_ = next((r for r in sorted(roots_, key=len, reverse=True) if rel_n == r or rel_n.startswith(r + os.sep)), "")
         if root_:
-            # один корень в каталоге «сворачивается» (его содержимое лежит прямо в «Файлы (USB)»), несколько — каждый виден папкой
+            # один корень в каталоге «сворачивается» (его содержимое лежит прямо в «Локальные файлы»), несколько — каждый виден папкой
             if len(roots_) > 1:
                 trail.append({"title": os.path.basename(root_) or root_, "index": None})
             parts = [x for x in os.path.relpath(rel_n, root_).split(os.sep) if x and x != "."]
@@ -6086,8 +6540,8 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
                     trail.append({"title": folder, "index": None})
         return trail
     if parent.startswith("localpl:") or parent == "localpl":
-        # USB playlists: Плейлисты (USB) → <имя плейлиста>
-        trail = [{"title": "Плейлисты (USB)", "index": None}]
+        # USB playlists: Локальные плейлисты → <имя плейлиста>
+        trail = [{"title": "Локальные плейлисты", "index": None}]
         rest = parent[8:] if parent.startswith("localpl:") else ""
         if rest:
             # music-rusrock-tilt_a93e9c26 → music-rusrock-tilt (id hash)
@@ -6333,7 +6787,7 @@ _BROWSE_DL_JS = r"""
   }
   function onStart(){
     var b=document.getElementById('b-dl-start'); if(b&&b.disabled)return;
-    if(cfg.paged){ location.href='/browse?id='+encodeURIComponent(cfg.folder)+'&all=1&dl=1'; return; }
+    if(cfg.paged){ location.href='/browse?id='+encodeURIComponent(cfg.folder)+'&all=1&dl=1'+(cfg.embed?'&embed=1':''); return; }
     enterSelect();
   }
   wrap.addEventListener('change',function(e){if(e.target.classList&&e.target.classList.contains('b-sel'))sync();});
@@ -6413,15 +6867,18 @@ _BROWSE_DL_JS = r"""
 """
 
 def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bool = False,
-                 all_items: bool = False, dl_auto: bool = False) -> str:
-    """Каталог DLNA-emu в веб-панели + запуск трека на ресивере."""
+                 all_items: bool = False, dl_auto: bool = False, embed: bool = False) -> str:
+    """Каталог DLNA-emu в веб-панели + запуск трека на ресивере.
+    embed=True — страница живёт во вкладке «Каталоги» страницы «Воспроизведение» (iframe): все ссылки
+    и форма ▶ несут embed=1, чтобы переходы по папкам не выходили из этой вкладки."""
+    eq = "&amp;embed=1" if embed else ""
     tree = _STATE.get("tree")
     if tree is None:
         return '<div class="card"><p class="muted">ContentTree недоступен</p></div>'
     if not _receiver_online():
         return ('<div class="card"><p class="muted" style="margin:0">Ресивер не в сети — каталоги доступны, '
                 'только когда он отвечает. Включите ресивер или проверьте раздел '
-                '<a href="/onkyo" style="color:var(--text)">разделом ресивера</a>.</p></div>')
+                '<a href="/onkyo" target="_top" style="color:var(--text)">разделом ресивера</a>.</p></div>')
 
     object_id = object_id or "0"
     chain = None
@@ -6440,6 +6897,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     try:
         items_xml, count, total = tree.browse(object_id, start, psize)
         rows = _parse_didl(items_xml or "")
+        arts = _didl_arts(items_xml or "")
     except Exception as e:
         return f'<div class="card"><p class="err">Ошибка: {html.escape(str(e))}</p></div>'
     finally:
@@ -6488,14 +6946,14 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     if object_id in ("", "0"):
         crumbs_html = '<span class="bc-cur">Корень</span>'
     else:
-        bits = ['<a class="bc" href="/browse?id=0">Корень</a>']
+        bits = [f'<a class="bc" href="/browse?id=0{eq}">Корень</a>']
         if not known:
             bits.append('<span class="bc-cur">…</span>')
         for i, node in enumerate(trail):
             if i == len(trail) - 1:
                 bits.append(f'<span class="bc-cur">{html.escape(node["title"])}</span>')
             else:
-                bits.append(f'<a class="bc" href="/browse?id={html.escape(node["id"], quote=True)}">'
+                bits.append(f'<a class="bc" href="/browse?id={html.escape(node["id"], quote=True)}{eq}">'
                             f'{html.escape(node["title"])}</a>')
         crumbs_html = '<span class="bc-sep">/</span>'.join(bits)
 
@@ -6504,15 +6962,20 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     trail_json = _json.dumps([{"title": n["title"], "index": n["index"]} for n in trail],
                              ensure_ascii=False) if (known or object_id in ("", "0")) else ""
 
+    editable = (object_id == "files" or object_id.startswith("files:")) and _fe_enabled() and _fe_lib() is not None
     folder_cards, track_cards = [], []
     dl_sites: set = set()
     for i, (kind, cid, _pid, title, res) in enumerate(rows):
         if kind == "container":
-            folder_cards.append(
-                f'<a class="b-card b-folder" href="/browse?id={html.escape(cid, quote=True)}">'
-                f'<span class="b-ico">📁</span><span class="b-title">{html.escape(title)}</span>'
-                f'<span class="b-arrow">›</span></a>'
-            )
+            card = (f'<a class="b-card b-folder" href="/browse?id={html.escape(cid, quote=True)}{eq}">'
+                    f'<span class="b-ico">📁</span><span class="b-title">{html.escape(title)}</span>'
+                    f'<span class="b-arrow">›</span></a>')
+            if editable and cid.startswith("files:"):
+                card = (f'<div class="fe-row" data-cid="{html.escape(cid, quote=True)}" data-kind="dir" '
+                        f'data-name="{html.escape(os.path.basename(_fe_cid_path(cid).rstrip("/")) or title, quote=True)}">'
+                        f'<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>{card}'
+                        f'<button type="button" class="fe-q" data-act="ren" title="Переименовать папку">✎</button></div>')
+            folder_cards.append(card)
             continue
         if not res and base:
             res = f"{base}/stream/{cid.replace(':', '/', 1)}"
@@ -6527,11 +6990,25 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
                 {"site": m_.group(1), "id": m_.group(2), "artist": a_.strip(), "title": t_.strip(), "n": start + i + 1},
                 ensure_ascii=False), quote=True) + "\""
             chk = '<label class="b-chk"><input type="checkbox" class="b-sel" checked></label>'
+        art = arts.get(cid, "")
+        if not art and m_ and m_.group(1) in _COVER_SITES:
+            art = f"/cover/{m_.group(1)}/{m_.group(2)}"      # как server._cover_for для стриминговых площадок
+        art = _dlna_cover_url(art)
+        ico = (f'<img class="b-art color-img" src="{html.escape(art, quote=True)}" alt="" loading="lazy" '
+               f'referrerpolicy="no-referrer" onerror="this.style.visibility=\'hidden\'">'
+               if art else '<span class="b-ico">🎵</span>')
+        fe_attr, fe_chk = "", ""
+        if editable and cid.startswith("file:"):
+            fe_attr = (f' data-cid="{html.escape(cid, quote=True)}" data-kind="file" '
+                       f'data-name="{html.escape(os.path.basename(_fe_cid_path(cid)) or title, quote=True)}"')
+            fe_chk = ('<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>'
+                      '<button type="button" class="fe-q" data-act="tags" title="Теги этого файла">✎</button>')
         track_cards.append(
-            f'<div class="b-card b-track"{dl_attr}>{chk}<span class="b-ico">🎵</span>'
+            f'<div class="b-card b-track"{dl_attr}{fe_attr}>{fe_chk}{chk}{ico}'
             f'<span class="b-title">{html.escape(title)}</span>'
             f'<form method="POST" action="/browse/play" class="b-play-form">'
             f'<input type="hidden" name="id" value="{html.escape(cid, quote=True)}">'
+            + ('<input type="hidden" name="embed" value="1">' if embed else '') +
             f'<input type="hidden" name="parent" value="{html.escape(object_id, quote=True)}">'
             f'<input type="hidden" name="idx" value="{start + i}">'
             f'<input type="hidden" name="start" value="{start}">'
@@ -6541,6 +7018,18 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
             f'<button class="b-play" type="submit" title="Играть на ресивере">▶</button></form></div>'
         )
 
+    back_html = ""
+    if object_id not in ("", "0"):
+        if len(trail) >= 2:
+            par_id, par_title = trail[-2]["id"], trail[-2]["title"]
+        else:
+            par_id, par_title = "0", "Корень"
+            hist = _BROWSE_TREE.get(object_id)
+            if hist and not (known and len(trail) < 2) and hist[0] not in ("", "0"):
+                par_id, par_title = hist[0], (_BROWSE_TREE.get(hist[0]) or ("", "выше"))[1]
+        back_html = (f'<a class="b-card b-back" href="/browse?id={html.escape(par_id, quote=True)}{eq}">'
+                     f'<span class="b-ico">↩</span><span class="b-title">Назад</span>'
+                     f'<span class="b-sub">{html.escape(par_title)}</span></a>')
     folders_html = f'<div class="b-grid">{"".join(folder_cards)}</div>' if folder_cards else ""
     tracks_html = f'<div class="b-list">{"".join(track_cards)}</div>' if track_cards else ""
     empty = ""
@@ -6553,7 +7042,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
         from .downloader import TIER_LABELS, tiers_for
         tier_ids = [t for t in ("flac", "mp3_320", "mp3_128") if any(t in tiers_for(x) for x in dl_sites)]
         cfg_ = {"name": (trail[-1]["title"] if trail else "Каталог"), "folder": object_id, "enabled": _dl_enabled(),
-                "paged": total > _BROWSE_PAGE and not all_items, "auto": bool(dl_auto and all_items or dl_auto and total <= _BROWSE_PAGE),
+                "paged": total > _BROWSE_PAGE and not all_items, "embed": embed, "auto": bool(dl_auto and all_items or dl_auto and total <= _BROWSE_PAGE),
                 "tiers": [{"id": t, "label": TIER_LABELS[t]} for t in tier_ids]}
         dl_bar = ('<div class="b-dl-bar" id="b-dl-bar" data-cfg="' + html.escape(json.dumps(cfg_, ensure_ascii=False), quote=True) + '">'
                   '<button type="button" class="small ghost" id="b-dl-start"'
@@ -6563,9 +7052,9 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     pager = ""
     if total > _BROWSE_PAGE and not all_items:
         oid_q = html.escape(object_id, quote=True)
-        prev_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={max(0, start - _BROWSE_PAGE)}">‹ Назад</a>'
+        prev_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={max(0, start - _BROWSE_PAGE)}{eq}">‹ Назад</a>'
                   if start > 0 else "")
-        next_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={start + _BROWSE_PAGE}">Дальше ›</a>'
+        next_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={start + _BROWSE_PAGE}{eq}">Дальше ›</a>'
                   if start + _BROWSE_PAGE < total else "")
         pager = f'<div style="display:flex;gap:10px;margin:14px 0 0">{prev_l}{next_l}</div>'
 
@@ -6587,21 +7076,854 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 .b-list{{display:flex;flex-direction:column;gap:6px}}
 .b-track .b-title{{flex:1;font-size:14px;line-height:1.35;word-break:break-word}}
 .b-ico{{font-size:18px;flex:none;width:28px;text-align:center}}
+.b-art{{width:46px;height:46px;border-radius:8px;object-fit:cover;background:var(--card2);flex:none}}
+.b-track{{padding:8px 14px}}
 .b-play-form{{margin:0;flex:none}}
 .b-play{{width:42px;height:42px;border-radius:50%;border:none;background:var(--acc);color:var(--acc-fg);font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(0,0,0,.25)}}
 .b-play:active{{transform:scale(.94)}}
 .b-sec{{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:18px 0 8px}}
+.b-back{{margin:0 0 4px}}
+.b-back .b-title{{flex:1;font-weight:600;font-size:14px}}
+.b-back .b-sub{{font-size:12px;color:var(--muted);max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 </style>
-<div class="card b-wrap" id="b-wrap">
-  <div class="b-crumbs">{crumbs_html}</div>
+<div class="card b-wrap keep-color" id="b-wrap" data-oid="{html.escape(object_id, quote=True)}" data-start="{start}">
+  {_FE_HTML if editable else ''}
+  {'' if embed else '<div class="b-crumbs">' + crumbs_html + '</div>'}
   <p class="b-meta">{start + 1 if count else 0}–{start + count} из {total}{' · показан весь каталог' if all_items and total > _BROWSE_PAGE else ''}</p>
-  <p class="b-meta">▶ запускает трек на ресивере: сначала через UPnP, если он не принимает — по тем же папкам в меню NET → Music Server → {html.escape(str((_cfg().get("server") or {}).get("name") or "DLNA-emu"))}.</p>
+  {back_html}
   {('<div class="b-sec">Папки</div>' + folders_html) if folder_cards else ''}
   {('<div class="b-sec b-sec-row"><span>Треки</span>' + dl_bar + '</div><div class="b-prog" id="b-dl-prog" style="display:none"></div>' + tracks_html) if track_cards else ''}
   {empty}{pager}
 </div>
 <style>{_BROWSE_DL_CSS}</style>
 <script>{_BROWSE_DL_JS}</script>
+{('<style>' + _FE_CSS + '</style><script>' + _FE_JS + '</script>') if editable else ''}
+"""
+
+
+
+# ============================================================
+#  «Каталоги» на странице плеера: путь к папке играющего трека, поиск и запуск локальных файлов
+# ============================================================
+
+def _queue_path_for_host(host: str) -> dict:
+    """Путь «Корень → … → папка» трека, который играет ресивер: для мини-меню «Каталоги» и строки «Назад»."""
+    try:
+        from .server import get_active_clients
+        from urllib.parse import quote as _q
+        tree = _STATE.get("tree")
+        if not host or tree is None:
+            return {"ok": False}
+        cl = next((c for c in get_active_clients() if c.get("ip") == host), None)
+        if not cl:
+            return {"ok": False}
+        svc = cl.get("service") or ""
+        fid = ""
+        if svc in ("usb", "local", "file", "files") and cl.get("path"):
+            fid = "files:" + _q(os.path.dirname(str(cl["path"])), safe="")
+        elif cl.get("track_id") and svc not in ("radio", "net", ""):
+            q = tree.peek_queue(svc, cl["track_id"], host, limit=1, include_current=True)
+            fid = str((q or {}).get("fid") or "")
+        if not fid:
+            return {"ok": False}
+        chain = _trail_by_descent(tree, fid)
+        if not chain:
+            return {"ok": False}
+        return {"ok": True, "folder": chain[-1]["id"],
+                "chain": [{"id": n["id"], "title": n["title"]} for n in chain]}
+    except Exception as e:   # noqa: BLE001
+        log.debug("queue path: %s", e, exc_info=True)
+        return {"ok": False}
+
+
+_FS_IDX: Dict[str, Any] = {"t": 0.0, "key": None, "rows": []}
+_FS_LOCK = threading.Lock()
+_FS_MAX = 300000
+
+
+def _fs_norm(s: str) -> str:
+    return (s or "").lower().replace("ё", "е")
+
+
+def _fs_rows(lib):
+    """Индекс аудиофайлов локальных папок: (путь, имя без расширения, путь относительно корня) в нижнем регистре; кэш 90 с."""
+    from .files_lib import AUDIO_EXT
+    roots = [str(r) for r in (getattr(lib, "roots", None) or [])]
+    now = time.time()
+    with _FS_LOCK:
+        if _FS_IDX["key"] == roots and now - _FS_IDX["t"] < 90 and _FS_IDX["rows"]:
+            return _FS_IDX["rows"]
+        rows = []
+        for r in roots:
+            for dp, dns, fns in os.walk(r):
+                dns[:] = [d for d in dns if not d.startswith(".")]
+                for fn in fns:
+                    stem, ext = os.path.splitext(fn)
+                    if fn.startswith(".") or ext.lower() not in AUDIO_EXT:
+                        continue
+                    fp = os.path.join(dp, fn)
+                    rows.append((fp, _fs_norm(stem), _fs_norm(os.path.relpath(fp, r))))
+                    if len(rows) >= _FS_MAX:
+                        break
+                if len(rows) >= _FS_MAX:
+                    break
+        _FS_IDX.update(t=now, key=roots, rows=rows)
+        return rows
+
+
+def _usb_files_search(toks: list, limit: int):
+    """Поиск по базе «Синхронизации» (Настройки → Настройка локального хранилища), если она включена и заполнена:
+    без обхода накопителя и без чтения тегов. None — база выключена / пуста / ничего не нашла: тогда ищем как обычно."""
+    from urllib.parse import quote as _q
+    usb = _STATE.get("usb")
+    try:
+        if usb is None or not usb.enabled():
+            return None
+        hits, total = usb.search(toks, limit * 3)
+    except Exception:   # noqa: BLE001
+        log.debug("usb search", exc_info=True)
+        return None
+    roots = _fe_roots()
+    out = []
+    for h in hits:
+        fp = h.get("path") or ""
+        cid = "file:" + _q(fp, safe="")
+        # база могла устареть (файл удалили / перенесли) или лежать вне папок «Локальных файлов» — такие пропускаем
+        if not os.path.isfile(fp) or _fe_resolve(cid, roots) is None:
+            continue
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        out.append({"id": cid, "title": h.get("t") or stem, "artist": h.get("a") or "", "album": h.get("al") or "",
+                    "folder": os.path.basename(os.path.dirname(fp))})
+        if len(out) >= limit:
+            break
+    if not out:
+        return None
+    return {"ok": True, "tracks": out, "total": max(total, len(out)), "via": "usb"}
+
+
+def _api_files_search(q: str, limit: int = 50) -> dict:
+    """Поиск только по локальным файлам: все слова запроса — в имени файла или пути папок. Теги берём лишь для найденного.
+    Если включена «Синхронизация» (база треков накопителя) — сначала ищем в ней; не нашли — обычный обход папок
+    (на случай, если база ещё не обновилась)."""
+    from urllib.parse import quote as _q
+    lib = _fe_lib()
+    if lib is None:
+        return {"ok": False, "error": "локальные файлы не подключены"}
+    toks = [t for t in re.split(r"\s+", _fs_norm(q).strip()) if t]
+    if not toks:
+        return {"ok": True, "tracks": []}
+    fast = _usb_files_search(toks, limit)
+    if fast is not None:
+        return fast
+    hits = []
+    for fp, stem, rel in _fs_rows(lib):
+        if all(t in rel for t in toks):
+            hits.append((0 if all(t in stem for t in toks) else 1, len(stem), fp))
+    hits.sort()
+    out = []
+    from . import tagger as _tg
+    for _s, _l, fp in hits[:limit]:
+        tags = {}
+        try:
+            tags = _tg.read_tags(fp) or {}
+        except Exception:   # noqa: BLE001
+            tags = {}
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        out.append({"id": "file:" + _q(fp, safe=""), "title": (tags.get("title") or stem),
+                    "artist": tags.get("artist") or "", "album": tags.get("album") or "",
+                    "folder": os.path.basename(os.path.dirname(fp))})
+    return {"ok": True, "tracks": out, "total": len(hits), "via": "scan"}
+
+
+def _files_play(cid: str) -> dict:
+    """Запустить найденный локальный файл на ресивере — тем же путём, что ▶ в каталоге (UPnP, затем меню NET)."""
+    from urllib.parse import quote as _q, unquote as _uq
+    tree, lib = _STATE.get("tree"), _fe_lib()
+    if tree is None or lib is None:
+        return {"ok": False, "error": "каталог недоступен"}
+    roots = _fe_roots()
+    real = _fe_resolve(cid or "", roots)
+    if not real or not os.path.isfile(real):
+        return {"ok": False, "error": "файл не найден"}
+    raw = _fe_cid_path(cid)
+    pdir = os.path.dirname(raw)
+    rr = [r for r in (getattr(lib, "roots", None) or []) if os.path.isdir(str(r))]
+    parent = ("files" if len(rr) == 1 and os.path.realpath(str(rr[0])) == os.path.realpath(pdir)
+              else "files:" + _q(pdir, safe=""))
+    _browse_client_scope(tree)
+    try:
+        xml, _c, _t = tree.browse(parent, 0, 10000)
+        rows = _parse_didl(xml or "")
+    finally:
+        if hasattr(tree, "set_request_client"):
+            tree.set_request_client("")
+    want = _uq(cid)
+    idx, title, url = None, os.path.basename(raw), ""
+    for i, (kind, rcid, _pid, rtitle, res) in enumerate(rows):
+        if kind != "container" and _uq(rcid or "") == want:
+            idx, title, url = i, (rtitle or title), (res or "")
+            break
+    if idx is None:
+        return {"ok": False, "error": "файл не найден в каталоге (обновился список папки?)"}
+    if not url:
+        base = (getattr(tree, "base_url", None) or "").rstrip("/")
+        if not base:
+            srv = _cfg().get("server") or {}
+            ann = _STATE.get("announce_ip") or srv.get("announce_ip") or ""
+            base = f"http://{ann}:{srv.get('port') or 8200}" if ann else ""
+        if base:
+            url = f"{base}/stream/{cid.replace(':', '/', 1)}"
+    mgr = _rx().manager
+    if not mgr.is_online():
+        return {"ok": False, "error": "ресивер не в сети"}
+    if not _PLAY_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "ресивер ещё выполняет предыдущую команду — подождите несколько секунд"}
+    try:
+        res = _play_on_receiver(mgr, parent, title, url, idx, "")
+    finally:
+        _PLAY_LOCK.release()
+    return {"ok": bool(res.get("ok")), "error": "" if res.get("ok") else str(res.get("error") or "не удалось запустить")}
+
+
+# ============================================================
+#  Редактирование локальных файлов во вкладке «Каталоги» (✎): теги, переименование, удаление
+# ============================================================
+
+_FE_LIMIT_READ = 300          # сколько файлов показывать в окне «Теги» (чтение заголовков)
+_FE_LIMIT_WRITE = 3000        # сколько файлов правим за один раз
+
+
+def _fe_lib():
+    return getattr(_STATE.get("tree"), "files", None)
+
+
+def _fe_enabled() -> bool:
+    """config.yaml → files.edit: false выключает кнопку ✎ и все /api/files/*. По умолчанию включено."""
+    f = _cfg().get("files")
+    v = f.get("edit", True) if isinstance(f, dict) else True
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _fe_roots():
+    lib = _fe_lib()
+    out = []
+    for r in (getattr(lib, "roots", None) or []):
+        try:
+            out.append(os.path.realpath(str(r)))
+        except OSError:
+            continue
+    return out
+
+
+def _fe_cid_path(cid: str) -> str:
+    from urllib.parse import unquote as _uq
+    if cid.startswith("files:"):
+        return _uq(cid[6:])
+    if cid.startswith("file:"):
+        return _uq(cid[5:])
+    return ""
+
+
+def _fe_resolve(cid: str, roots):
+    """cid каталога/трека → путь. None — вне настроенных папок, сам корень или не существует."""
+    raw = _fe_cid_path(cid or "")
+    if not raw or not os.path.isabs(raw):
+        return None
+    parent = os.path.realpath(os.path.dirname(raw.rstrip("/")))
+    real = os.path.join(parent, os.path.basename(raw.rstrip("/")))
+    for r in roots:
+        if parent == r or parent.startswith(r + os.sep):         # внутри корня (сам корень править нельзя)
+            if os.path.lexists(real):
+                return real
+    return None
+
+
+def _fe_natkey(s: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def _fe_inside(p: str, roots) -> bool:
+    """Настоящий путь файла (после симлинков) лежит внутри одной из папок эмулятора."""
+    if not roots:
+        return True
+    rp = os.path.realpath(p)
+    return any(rp == r or rp.startswith(r + os.sep) for r in roots)
+
+
+def _fe_expand(paths, limit: int, roots=()):
+    """Файлы и папки → список аудиофайлов (папки обходятся рекурсивно, в натуральном порядке имён)."""
+    from .files_lib import AUDIO_EXT
+    out, seen = [], set()
+    for p in paths:
+        if os.path.isdir(p) and not os.path.islink(p):
+            for dp, dns, fns in os.walk(p):
+                dns[:] = sorted((d for d in dns if not d.startswith(".")), key=_fe_natkey)
+                for fn in sorted(fns, key=_fe_natkey):
+                    fp = os.path.join(dp, fn)
+                    if (not fn.startswith(".") and os.path.splitext(fn)[1].lower() in AUDIO_EXT and fp not in seen
+                            and _fe_inside(fp, roots)):
+                        seen.add(fp)
+                        out.append(fp)
+                        if len(out) >= limit:
+                            return out
+        elif (os.path.isfile(p) and os.path.splitext(p)[1].lower() in AUDIO_EXT and p not in seen
+              and _fe_inside(p, roots)):
+            seen.add(p)
+            out.append(p)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _fe_unique(path: str, taken=()) -> str:
+    if not os.path.lexists(path) and path not in taken:
+        return path
+    base, ext = os.path.splitext(path)
+    n = 2
+    while os.path.lexists(f"{base} ({n}){ext}") or f"{base} ({n}){ext}" in taken:
+        n += 1
+    return f"{base} ({n}){ext}"
+
+
+def _fe_items(form, roots):
+    import json as _j
+    try:
+        cids = _j.loads(form.get("items") or "[]")
+    except ValueError:
+        cids = []
+    paths, bad = [], 0
+    for c in cids if isinstance(cids, list) else []:
+        p = _fe_resolve(str(c), roots)
+        if p is None:
+            bad += 1
+        elif p not in paths:
+            paths.append(p)
+    return paths, bad
+
+
+def _fe_handle(path: str, form: dict) -> dict:
+    import json as _j
+    from . import tagedit
+    if not _fe_enabled() or _fe_lib() is None:
+        return {"ok": False, "error": "редактирование файлов выключено (config.yaml → files.edit) или папки не настроены"}
+    roots = _fe_roots()
+    paths, bad = _fe_items(form, roots)
+    if not paths:
+        return {"ok": False, "error": "ничего не выбрано или пути вне папок эмулятора"}
+    op = path[len("/api/files/"):]
+
+    if op == "stat":
+        nf = nd = na = 0
+        from .files_lib import AUDIO_EXT
+        for p in paths:
+            if os.path.isdir(p) and not os.path.islink(p):
+                nd += 1
+                for _dp, dns, fns in os.walk(p):
+                    nd += len(dns)
+                    nf += len(fns)
+                    na += sum(1 for f in fns if os.path.splitext(f)[1].lower() in AUDIO_EXT)
+            else:
+                nf += 1
+                na += 1 if os.path.splitext(p)[1].lower() in AUDIO_EXT else 0
+        return {"ok": True, "files": nf, "dirs": nd, "audio": na, "items": len(paths)}
+
+    if op == "delete":
+        import shutil
+        done_f = done_d = 0
+        failed = []
+        for p in paths:
+            try:
+                if any(r == p or r.startswith(p + os.sep) for r in roots):      # папка, внутри которой лежит корень
+                    raise OSError("внутри лежит корневая папка эмулятора")
+                if os.path.islink(p) or os.path.isfile(p):
+                    os.unlink(p)
+                    done_f += 1
+                elif os.path.isdir(p):
+                    shutil.rmtree(p)
+                    done_d += 1
+                log.warning("files: удалено %s", p)
+            except OSError as e:
+                failed.append({"name": os.path.basename(p), "error": str(e)})
+        return {"ok": not failed, "files": done_f, "dirs": done_d, "failed": failed}
+
+    if op == "rename":
+        dry = form.get("dry") == "1"
+        pattern = (form.get("pattern") or "").strip()
+        res, failed = [], []
+        if not pattern:                                                         # одно имя (файл или папка)
+            if len(paths) != 1:
+                return {"ok": False, "error": "для переименования одним именем выберите один элемент"}
+            p = paths[0]
+            new = tagedit.clean_filename(form.get("name") or "")
+            if not new:
+                return {"ok": False, "error": "пустое имя"}
+            if os.path.isfile(p) and os.path.splitext(new)[1].lower() != os.path.splitext(p)[1].lower():
+                new += os.path.splitext(p)[1]
+            target = os.path.join(os.path.dirname(p), new)
+            if os.path.lexists(target) and not (os.path.normcase(target) == os.path.normcase(p) or
+                                                (os.path.exists(target) and os.path.samefile(target, p))):
+                return {"ok": False, "error": f"«{new}» уже существует"}
+            plan = [(p, target)]
+        else:                                                                    # по тегам, много файлов
+            files = [x for x in paths if os.path.isfile(x)]
+            plan, taken = [], set()
+            for p in files[:_FE_LIMIT_WRITE]:
+                try:
+                    flds = tagedit.read_fields(p)
+                except tagedit.TagEditError as e:
+                    failed.append({"name": os.path.basename(p), "error": str(e)})
+                    continue
+                stem = tagedit.clean_filename(tagedit.format_pattern(pattern, flds))
+                if not stem:
+                    failed.append({"name": os.path.basename(p), "error": "по шаблону получилось пустое имя (нет тегов?)"})
+                    continue
+                tgt = os.path.join(os.path.dirname(p), stem + os.path.splitext(p)[1])
+                if tgt != p:
+                    tgt = _fe_unique(tgt, taken)
+                taken.add(tgt)
+                plan.append((p, tgt))
+        if dry:
+            return {"ok": True, "preview": [{"old": os.path.basename(a), "new": os.path.basename(b)} for a, b in plan[:40]],
+                    "total": len(plan), "failed": failed[:10]}
+        for a, b in plan:
+            if a == b:
+                continue
+            try:
+                os.rename(a, b)
+                res.append({"old": os.path.basename(a), "new": os.path.basename(b)})
+                log.info("files: %s → %s", a, b)
+            except OSError as e:
+                failed.append({"name": os.path.basename(a), "error": str(e)})
+        return {"ok": not failed, "renamed": len(res), "failed": failed}
+
+    files = _fe_expand(paths, _FE_LIMIT_READ if op == "tags/get" else _FE_LIMIT_WRITE, roots)
+
+    if op == "tags/get":
+        from urllib.parse import quote as _uq_
+        rows, unsupported, common = [], 0, {}
+        for p in files:
+            try:
+                d = tagedit.read_fields(p)
+            except tagedit.TagEditError as e:
+                rows.append({"name": os.path.basename(p), "error": str(e)})
+                continue
+            if not d.get("_format"):
+                unsupported += 1
+                continue
+            rows.append({"name": os.path.basename(p), "fields": {k: d[k] for k in tagedit.FIELDS}, "cover": bool(d.get("_cover")),
+                         "path": p})
+        ok_rows = [r for r in rows if "fields" in r]
+        for k in tagedit.FIELDS:
+            vals = {r["fields"][k] for r in ok_rows}
+            common[k] = (next(iter(vals)) if len(vals) == 1 else None) if ok_rows else ""
+        return {"ok": True, "count": len(files), "readable": len(ok_rows), "unsupported": unsupported,
+                "errors": [r for r in rows if "error" in r][:10], "common": common,
+                "labels": tagedit.FIELD_LABELS, "fields": tagedit.FIELDS,
+                "names": [r["name"] for r in ok_rows][:6], "truncated": len(files) >= _FE_LIMIT_READ,
+                "cover": any(r.get("cover") for r in ok_rows),
+                "cover_cid": next(("file:" + _uq_(r["path"], safe="") for r in ok_rows if r.get("cover")), "")}
+
+    if op == "tags/set":
+        try:
+            changes = _j.loads(form.get("changes") or "{}")
+        except ValueError:
+            changes = {}
+        changes = {k: str(v) for k, v in (changes.items() if isinstance(changes, dict) else []) if k in tagedit.FIELDS}
+        pat = (form.get("fromname") or "").strip()
+        numbering = form.get("number") == "1"
+        try:
+            start = int(form.get("number_start") or 1)
+        except ValueError:
+            start = 1
+        with_total = form.get("number_total") == "1"
+        cover_op = (form.get("cover") or "").strip()       # "" — не трогать, "delete" — удалить, "set" — заменить (cover_data)
+        cover_bytes = None
+        if cover_op == "set":
+            import base64 as _b64
+            try:
+                cover_bytes = _b64.b64decode(form.get("cover_data") or "", validate=False)
+            except Exception:   # noqa: BLE001
+                cover_bytes = b""
+            if not cover_bytes or len(cover_bytes) > 8 * 1024 * 1024:
+                return {"ok": False, "error": "обложка не получена или больше 8 МБ"}
+            try:
+                tagedit._img_mime(cover_bytes)
+            except tagedit.TagEditError as e:
+                return {"ok": False, "error": str(e)}
+        elif cover_op == "delete":
+            cover_bytes = b""
+        done, skipped, failed, n = 0, 0, [], 0
+        sup = [p for p in files if tagedit.detect(p)]
+        for p in files:
+            if not tagedit.detect(p):
+                skipped += 1
+                continue
+            flds: dict = {}
+            if pat:
+                flds.update(tagedit.parse_pattern(pat, os.path.splitext(os.path.basename(p))[0]))
+            flds.update(changes)
+            if numbering:
+                flds["track"] = str(start + n) + (f"/{len(sup)}" if with_total else "")
+            n += 1
+            if cover_bytes is not None:
+                if cover_bytes == b"" and not flds and not tagedit.read_fields(p).get("_cover"):
+                    continue                                   # обложки и так нет, больше ничего не меняем — файл не трогаем
+                flds["_cover"] = cover_bytes
+            if not flds:
+                continue
+            try:
+                tagedit.write_fields(p, flds)
+                done += 1
+            except (tagedit.TagEditError, OSError) as e:
+                failed.append({"name": os.path.basename(p), "error": str(e)})
+        log.info("files: теги записаны в %d файл(ов), ошибок %d", done, len(failed))
+        if cover_bytes is not None:
+            try:
+                cv = getattr(_STATE.get("tree"), "covers_svc", None)
+                if cv is not None:
+                    cv.invalidate()                            # DLNA не должен отдавать старую обложку из кэша
+            except Exception:   # noqa: BLE001
+                log.debug("covers invalidate", exc_info=True)
+        return {"ok": not failed, "done": done, "skipped": skipped, "failed": failed[:10], "nfailed": len(failed)}
+
+    return {"ok": False, "error": "неизвестная операция"}
+
+
+def _fe_origin_ok(handler) -> bool:
+    """Запросы, меняющие файлы, принимаем только со страницы самого эмулятора (защита от чужих сайтов в браузере)."""
+    from urllib.parse import urlparse as _up
+    host = (handler.headers.get("Host") or "").strip().lower()
+    for h in ("Origin", "Referer"):
+        v = handler.headers.get(h)
+        if v:
+            return _up(v).netloc.lower() == host
+    return True
+
+
+
+_FE_CSS = """
+.fe-top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0;margin:-4px 0 8px;background:var(--bg)}
+.fe-pen{width:36px;height:36px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:var(--text);font-size:16px;cursor:pointer;line-height:1;padding:0}
+.fe-pen:hover,.fe-on .fe-pen{background:var(--card2)}
+.fe-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
+.fe-tools[hidden]{display:none}
+.fe-tools button,.fe-box button{font:inherit;font-size:12.5px;padding:6px 11px;border-radius:9px;border:1px solid var(--line2);background:transparent;color:var(--text);cursor:pointer}
+.fe-tools button:hover:not(:disabled),.fe-box button:hover:not(:disabled){background:var(--card2)}
+.fe-tools button:disabled,.fe-box button:disabled{opacity:.4;cursor:default}
+.fe-tools .fe-danger,.fe-box .fe-danger{border-color:#c0504d;color:#e5827f}
+.fe-q{display:none;flex:none;align-items:center;justify-content:center;width:32px;border-radius:9px;border:1px solid var(--line2);background:transparent;color:var(--text);cursor:pointer;padding:0;font-size:14px}
+.fe-q:hover{background:var(--card2)}
+.fe-on .fe-q{display:flex}
+body.embed .fe-top{display:none}
+body.embed.fe-on .fe-top{display:flex}
+.b-ed-chk{display:none;align-items:center;flex:none;padding:0 2px;cursor:pointer}
+.fe-on .b-ed-chk{display:flex}
+.b-ed-chk input{width:18px;height:18px;margin:0;cursor:pointer}
+.fe-row{display:flex;align-items:stretch;gap:8px}
+.fe-row>a{flex:1;min-width:0}
+.fe-on .b-track{cursor:pointer}
+.fe-on .b-track.fe-picked,.fe-on .fe-row.fe-picked>a{border-color:var(--acc);background:var(--card2)}
+.fe-modal{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.55)}
+.fe-modal[hidden]{display:none}
+.fe-box{width:min(520px,100%);max-height:calc(100vh - 28px);overflow:auto;background:var(--card);border:1px solid var(--line2);border-radius:14px;padding:16px 18px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.fe-box h3{margin:0 0 4px;font-size:16px}
+.fe-box .fe-sub{font-size:12px;color:var(--muted);margin:0 0 12px;word-break:break-word}
+.fe-box label.fe-f{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}
+.fe-box input[type=text],.fe-box input[type=number]{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--line2);background:var(--bg);color:var(--text);font:inherit;font-size:14px}
+.fe-box .fe-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+.fe-box .fe-grid .fe-wide{grid-column:1/-1}
+.fe-box .fe-opt{display:flex;align-items:center;gap:8px;margin:10px 0 0;font-size:13px;color:var(--text)}
+.fe-box .fe-opt input[type=text],.fe-box .fe-opt input[type=number]{width:auto;flex:1;min-width:0}
+.fe-box .fe-act{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.fe-box .fe-msg{margin:10px 0 0;font-size:12.5px;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+.fe-box .fe-msg.err{color:#e5827f}
+.fe-box .fe-prev{margin-top:8px;max-height:180px;overflow:auto;font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:9px;padding:6px 9px}
+.fe-box .fe-prev div{padding:2px 0;word-break:break-word}
+.fe-box .fe-prev b{color:var(--text);font-weight:500}
+.fe-box .fe-spin{display:inline-block;width:13px;height:13px;border:2px solid var(--line2);border-top-color:var(--text);border-radius:50%;animation:fespin .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes fespin{to{transform:rotate(360deg)}}
+.fe-toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:120;padding:10px 16px;border-radius:12px;background:var(--card2);border:1px solid var(--line2);font-size:13.5px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.fe-toast.err{border-color:#c0504d}
+.fe-box [hidden]{display:none!important}
+.fe-cover{display:flex;gap:12px;align-items:flex-start;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.fe-cov-img{width:84px;height:84px;flex:none;border-radius:10px;background:var(--bg);border:1px solid var(--line2);overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted)}
+.fe-cov-img img{width:100%;height:100%;object-fit:cover;display:block}
+.fe-cov-side{min-width:0;flex:1}
+.fe-cov-st{font-size:12.5px;color:var(--muted);margin:4px 0 8px}
+.fe-cov-btns{display:flex;gap:6px;flex-wrap:wrap}
+.fe-crop-box{width:min(620px,100%)}
+.fe-ar{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.fe-ar button.on{background:var(--card2);border-color:var(--acc)}
+.fe-stage-w{display:flex;justify-content:center}
+.fe-stage{position:relative;overflow:hidden;background:#000;touch-action:none;user-select:none;-webkit-user-select:none}
+.fe-stage img{display:block;pointer-events:none}
+.fe-rect{position:absolute;box-shadow:0 0 0 9999px rgba(0,0,0,.6);outline:2px solid #fff;cursor:move;touch-action:none;box-sizing:border-box}
+.fe-rect i{position:absolute;width:20px;height:20px;background:#fff;border:2px solid #000;box-sizing:border-box;border-radius:4px;touch-action:none}
+.fe-rect i[data-c=tl]{left:-10px;top:-10px;cursor:nwse-resize}
+.fe-rect i[data-c=tr]{right:-10px;top:-10px;cursor:nesw-resize}
+.fe-rect i[data-c=bl]{left:-10px;bottom:-10px;cursor:nesw-resize}
+.fe-rect i[data-c=br]{right:-10px;bottom:-10px;cursor:nwse-resize}
+.fe-ci{margin:8px 0 0;font-size:12.5px;color:var(--muted);text-align:center}
+"""
+
+_FE_HTML = """
+<div class="fe-top" id="fe-top">
+  <button type="button" class="fe-pen" id="fe-pen" title="Редактировать: теги, переименование, удаление" aria-label="Редактировать">&#9998;</button>
+  <div class="fe-tools" id="fe-tools" hidden>
+    <span id="fe-cnt">Выбрано: 0</span>
+    <button type="button" id="fe-all">Все</button><button type="button" id="fe-none">Снять</button>
+    <button type="button" id="fe-tags" disabled title="Редактировать теги выбранных файлов (папки — все файлы внутри)">&#127991; Теги</button>
+    <button type="button" id="fe-ren" disabled title="Переименовать">&#9998; Имя</button>
+    <button type="button" id="fe-del" class="fe-danger" disabled title="Удалить выбранное с накопителя">&#128465; Удалить</button>
+  </div>
+</div>
+<div class="fe-modal" id="fe-modal" hidden><div class="fe-box" id="fe-box" role="dialog" aria-modal="true"></div></div>
+<div class="fe-modal" id="fe-crop-m" hidden style="z-index:110"><div class="fe-box fe-crop-box" id="fe-crop-box" role="dialog" aria-modal="true"></div></div>
+"""
+
+_FE_JS = r"""
+(function(){
+'use strict';
+var $=function(i){return document.getElementById(i);};
+var body=document.body,modal=$('fe-modal'),box=$('fe-box');
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function post(url,data){var b=[],k;for(k in data)b.push(encodeURIComponent(k)+'='+encodeURIComponent(data[k]));
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b.join('&')}).then(function(r){return r.json();});}
+function toast(t,err){var d=document.createElement('div');d.className='fe-toast'+(err?' err':'');d.textContent=t;document.body.appendChild(d);setTimeout(function(){d.remove();},err?6000:3200);}
+function reload(){   /* не location.reload(): страница могла прийти ответом на POST (▶) — Firefox спросил бы «повторить отправку» и запустил трек заново */
+  try{parent.postMessage('rx-loading',location.origin);}catch(e){}
+  var wr=$('b-wrap'),oid=wr&&wr.getAttribute('data-oid');
+  if(oid){location.replace('/browse?id='+encodeURIComponent(oid)+'&start='+(wr.getAttribute('data-start')||0)+(body.classList.contains('embed')?'&embed=1':''));}
+  else location.replace(location.pathname+location.search);
+}
+function rows(){return Array.prototype.slice.call(document.querySelectorAll('[data-cid]'));}
+function picked(){return rows().filter(function(r){var c=r.querySelector('.fe-sel');return c&&c.checked;});}
+function items(){return JSON.stringify(picked().map(function(r){return r.getAttribute('data-cid');}));}
+function upd(){
+  var p=picked(),n=p.length,onlyFiles=p.every(function(r){return r.getAttribute('data-kind')==='file';});
+  $('fe-cnt').textContent='Выбрано: '+n;
+  $('fe-tags').disabled=!n;$('fe-del').disabled=!n;
+  $('fe-ren').disabled=!(n===1||(n>1&&onlyFiles));
+  rows().forEach(function(r){var c=r.querySelector('.fe-sel');r.classList.toggle('fe-picked',!!(c&&c.checked));});
+}
+function setEdit(on){
+  body.classList.toggle('fe-on',on);$('fe-tools').hidden=!on;
+  try{sessionStorage.setItem('fe-on',on?'1':'');}catch(e){}
+  if(!on){rows().forEach(function(r){var c=r.querySelector('.fe-sel');if(c)c.checked=false;});}
+  upd();
+}
+$('fe-pen').onclick=function(){setEdit(!body.classList.contains('fe-on'));};
+$('fe-all').onclick=function(){rows().forEach(function(r){var c=r.querySelector('.fe-sel');if(c)c.checked=true;});upd();};
+$('fe-none').onclick=function(){rows().forEach(function(r){var c=r.querySelector('.fe-sel');if(c)c.checked=false;});upd();};
+document.addEventListener('change',function(e){if(e.target.classList&&e.target.classList.contains('fe-sel'))upd();});
+document.addEventListener('click',function(e){   /* в режиме правки клик по строке трека ставит/снимает галочку (▶ работает как обычно) */
+  if(!body.classList.contains('fe-on'))return;
+  var row=e.target.closest&&e.target.closest('.b-track[data-cid]');
+  if(!row||e.target.closest('a,button,input,label,form'))return;
+  var c=row.querySelector('.fe-sel');if(c){c.checked=!c.checked;upd();}
+});
+function openBox(html){box.innerHTML=html;modal.hidden=false;var f=box.querySelector('input[type=text],input[type=number]');if(f){f.focus();if(f.select)f.select();}}
+function closeBox(){modal.hidden=true;box.innerHTML='';}
+modal.addEventListener('mousedown',function(e){if(e.target===modal)closeBox();});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!modal.hidden)closeBox();});
+function msg(t,err){var m=box.querySelector('.fe-msg');if(!m)return;m.className='fe-msg'+(err?' err':'');m.innerHTML=t;}
+function busy(on,t){var b=box.querySelectorAll('button');Array.prototype.forEach.call(b,function(x){x.disabled=on;});if(on)msg('<span class="fe-spin"></span>'+esc(t||'Подождите…'));}
+function errList(f){return (f||[]).map(function(x){return '• '+esc(x.name)+': '+esc(x.error);}).join('<br>');}
+function sub(){var p=picked();return p.length===1?esc(p[0].getAttribute('data-name')):'Выбрано элементов: '+p.length;}
+
+/* ---------- удаление ---------- */
+$('fe-del').onclick=function(){
+  var it=items();
+  openBox('<h3>Удалить?</h3><p class="fe-sub">'+sub()+'</p><div class="fe-msg"><span class="fe-spin"></span>Считаю…</div><div class="fe-act"><button type="button" id="fe-x">Отмена</button><button type="button" class="fe-danger" id="fe-go" disabled>Удалить</button></div>');
+  $('fe-x').onclick=closeBox;
+  post('/api/files/stat',{items:it}).then(function(j){
+    if(!j||!j.ok){msg(esc((j&&j.error)||'ошибка'),true);return;}
+    var t='Будет безвозвратно удалено с накопителя: файлов — '+j.files+(j.dirs?', папок — '+j.dirs+' (вместе со всем содержимым)':'')+'.';
+    msg(esc(t));$('fe-go').disabled=false;
+    $('fe-go').onclick=function(){busy(true,'Удаляю…');
+      post('/api/files/delete',{items:it}).then(function(r){
+        if(r&&r.ok){closeBox();toast('Удалено: файлов — '+r.files+', папок — '+r.dirs);setTimeout(reload,600);}
+        else{busy(false);$('fe-go').disabled=true;msg(((r&&r.failed&&r.failed.length)?'Не удалось удалить:<br>'+errList(r.failed):esc((r&&r.error)||'ошибка')),true);}
+      }).catch(function(){busy(false);msg('Нет связи с сервером',true);});};
+  }).catch(function(){msg('Нет связи с сервером',true);});
+};
+
+/* ---------- переименование ---------- */
+$('fe-ren').onclick=function(){
+  var p=picked(),it=items();
+  if(p.length===1){
+    var nm=p[0].getAttribute('data-name');
+    openBox('<h3>Переименовать</h3><p class="fe-sub">'+(p[0].getAttribute('data-kind')==='dir'?'Папка':'Файл')+'</p><input type="text" id="fe-nm" value="'+esc(nm)+'"><div class="fe-msg"></div><div class="fe-act"><button type="button" id="fe-x">Отмена</button><button type="button" id="fe-go">Переименовать</button></div>');
+    $('fe-x').onclick=closeBox;
+    var go=function(){busy(true,'Переименовываю…');
+      post('/api/files/rename',{items:it,name:$('fe-nm').value}).then(function(r){
+        if(r&&r.ok){closeBox();toast('Переименовано');setTimeout(reload,500);}
+        else{busy(false);msg(esc((r&&r.error)||errList(r&&r.failed)||'ошибка'),true);}
+      }).catch(function(){busy(false);msg('Нет связи с сервером',true);});};
+    $('fe-go').onclick=go;$('fe-nm').onkeydown=function(e){if(e.key==='Enter')go();};
+    return;
+  }
+  openBox('<h3>Переименовать по тегам</h3><p class="fe-sub">Файлов: '+p.length+'. Шаблон: %artist% %title% %album% %track% %year% %genre% %disc% %albumartist%</p><input type="text" id="fe-pt" value="%track% - %title%"><div class="fe-prev" id="fe-pv">…</div><div class="fe-msg"></div><div class="fe-act"><button type="button" id="fe-x">Отмена</button><button type="button" id="fe-go">Переименовать</button></div>');
+  $('fe-x').onclick=closeBox;
+  var tm=null,prev=function(){
+    post('/api/files/rename',{items:it,pattern:$('fe-pt').value,dry:'1'}).then(function(r){
+      var pv=$('fe-pv');if(!pv)return;
+      if(!r||!r.ok){pv.textContent=(r&&r.error)||'ошибка';return;}
+      pv.innerHTML=r.preview.map(function(x){return '<div>'+esc(x.old)+' → <b>'+esc(x.new)+'</b></div>';}).join('')+(r.total>r.preview.length?'<div>… и ещё '+(r.total-r.preview.length)+'</div>':'')+(r.failed&&r.failed.length?'<div class="fe-msg err">'+errList(r.failed)+'</div>':'');
+    });};
+  $('fe-pt').oninput=function(){clearTimeout(tm);tm=setTimeout(prev,350);};prev();
+  $('fe-go').onclick=function(){busy(true,'Переименовываю…');
+    post('/api/files/rename',{items:it,pattern:$('fe-pt').value}).then(function(r){
+      if(r&&r.ok){closeBox();toast('Переименовано файлов: '+r.renamed);setTimeout(reload,500);}
+      else{busy(false);msg('Переименовано: '+((r&&r.renamed)||0)+'.<br>'+(r&&r.failed&&r.failed.length?errList(r.failed):esc((r&&r.error)||'ошибка')),true);}
+    }).catch(function(){busy(false);msg('Нет связи с сервером',true);});};
+};
+
+/* ---------- теги ---------- */
+
+/* ---- обложка в окне «Теги»: загрузка файла через браузер, изменение разрешения, удаление ---- */
+var RS_PRESETS=[['Как есть',0],['1400',1400],['1000',1000],['800',800],['600',600],['500',500],['300',300]];
+function clampN(v,a,b){return Math.max(a,Math.min(b,v));}
+/* изменение разрешения обложки с сохранением пропорций (без кадрирования) */
+function openCrop(src,done){
+  var m=$('fe-crop-m'),cb=$('fe-crop-box'),img=src.img,iw=img.naturalWidth,ih=img.naturalHeight;
+  var h='<h3>Обложка: размер</h3><p class="fe-sub">Исходная картинка: '+iw+' × '+ih+' px. Пропорции сохраняются — выберите длинную сторону или введите ширину/высоту.</p><div class="fe-ar" id="fe-ar">';
+  RS_PRESETS.forEach(function(a,i){h+='<button type="button" data-i="'+i+'">'+esc(a[0]==='Как есть'?a[0]:a[0]+' px')+'</button>';});
+  h+='</div><div class="fe-stage-w"><img class="color-img" alt="" id="fe-simg" style="max-width:100%;max-height:'+Math.max(160,Math.min(window.innerHeight-380,360))+'px;border-radius:8px;border:1px solid var(--line2)"></div>'
+    +'<div class="fe-ci" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">'
+    +'<label>Ширина <input type="number" id="fe-w" min="16" max="'+iw+'" style="width:84px"></label> × '
+    +'<label>Высота <input type="number" id="fe-h" min="16" max="'+ih+'" style="width:84px"></label> px'
+    +'<label style="margin-left:auto">Качество JPEG <input type="number" id="fe-q" min="50" max="100" value="92" style="width:60px"></label></div>'
+    +'<div class="fe-ci" id="fe-ci" style="margin-top:6px"></div><div class="fe-act"><button type="button" id="fe-c-x">Отмена</button><button type="button" id="fe-c-ok">Готово</button></div>';
+  cb.innerHTML=h;m.hidden=false;$('fe-simg').src=src.url;
+  var W=iw,H=ih,act=0,ratio=iw/ih;
+  function info(){
+    $('fe-w').value=W;$('fe-h').value=H;
+    var txt='Результат: '+W+' × '+H+' px';
+    if(W<iw)txt+=' ('+Math.round(W*100/iw)+'% от оригинала)';
+    $('fe-ci').textContent=txt;
+    Array.prototype.forEach.call($('fe-ar').querySelectorAll('button'),function(b){b.classList.toggle('on',+b.getAttribute('data-i')===act);});
+  }
+  function byLong(L){                       /* длинная сторона = L (не увеличиваем сверх оригинала) */
+    if(!L||L>=Math.max(iw,ih)){W=iw;H=ih;return;}
+    if(iw>=ih){W=L;H=Math.max(1,Math.round(L/ratio));}else{H=L;W=Math.max(1,Math.round(L*ratio));}
+  }
+  $('fe-ar').onclick=function(e){var b=e.target.closest('button');if(!b)return;act=+b.getAttribute('data-i');byLong(RS_PRESETS[act][1]);info();};
+  $('fe-w').oninput=function(){var v=clampN(parseInt(this.value,10)||0,1,iw);if(!v)return;W=v;H=Math.max(1,Math.round(v/ratio));act=-1;
+    $('fe-h').value=H;$('fe-ci').textContent='Результат: '+W+' × '+H+' px';Array.prototype.forEach.call($('fe-ar').querySelectorAll('button'),function(b){b.classList.remove('on');});};
+  $('fe-h').oninput=function(){var v=clampN(parseInt(this.value,10)||0,1,ih);if(!v)return;H=v;W=Math.max(1,Math.round(v*ratio));act=-1;
+    $('fe-w').value=W;$('fe-ci').textContent='Результат: '+W+' × '+H+' px';Array.prototype.forEach.call($('fe-ar').querySelectorAll('button'),function(b){b.classList.remove('on');});};
+  function close(){m.hidden=true;cb.innerHTML='';}
+  $('fe-c-x').onclick=close;
+  $('fe-c-ok').onclick=function(){
+    var url,b64,q=clampN((parseInt($('fe-q').value,10)||92)/100,0.5,1);
+    if(W>=iw&&H>=ih&&/^image\/(jpeg|png)$/.test(src.type)){url=src.url;}      /* размер не менялся — как есть, без потери качества */
+    else{
+      var cv=document.createElement('canvas');cv.width=W;cv.height=H;
+      var cx=cv.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,W,H);cx.imageSmoothingQuality='high';
+      /* большое уменьшение — по шагам (в 2 раза), иначе картинка получается рваной */
+      var cur=img,cw=iw,ch=ih;
+      while(cw/2>W&&ch/2>H){
+        var t=document.createElement('canvas');t.width=Math.round(cw/2);t.height=Math.round(ch/2);
+        var tc=t.getContext('2d');tc.imageSmoothingQuality='high';tc.drawImage(cur,0,0,t.width,t.height);cur=t;cw=t.width;ch=t.height;
+      }
+      cx.drawImage(cur,0,0,cw,ch,0,0,W,H);url=cv.toDataURL('image/jpeg',q);
+    }
+    b64=url.split(',')[1]||'';
+    if(!b64||b64.length>10*1024*1024){toast('Не получилось подготовить обложку (слишком большая?)',true);return;}
+    close();done({url:url,b64:b64});
+  };
+  byLong(1400);act=(Math.max(iw,ih)>1400)?1:0;info();     /* по умолчанию — не больше 1400 px, как было */
+}
+function coverEditor(j){
+  var multi=j.readable>1,st={op:'',b64:'',url:'',src:null};
+  function render(){
+    var im=$('fe-cov-img'),tx=$('fe-cov-st'),ed=$('fe-cov-ed'),dl=$('fe-cov-del');
+    if(st.op==='set'){
+      im.innerHTML='<img class="color-img" alt="" src="'+st.url+'">';
+      tx.textContent='Новая обложка — запишется при нажатии «Сохранить»'+(multi?' во все файлы':'');ed.hidden=!st.src;dl.hidden=false;dl.textContent='Убрать новую';
+    }else if(st.op==='delete'){
+      im.textContent='нет';tx.textContent='Будет удалена при нажатии «Сохранить»'+(multi?' из всех файлов':'');ed.hidden=true;dl.hidden=false;dl.textContent='Отменить удаление';
+    }else if(j.cover&&j.cover_cid){
+      im.innerHTML='<img class="color-img" alt="" src="/api/files/cover?cid='+encodeURIComponent(j.cover_cid)+'&t='+Date.now()+'">';
+      tx.textContent=multi?'Есть у части или у всех выбранных файлов':'Вшитая обложка';ed.hidden=true;dl.hidden=false;dl.textContent='Удалить обложку';
+    }else{
+      im.textContent='нет';tx.textContent='Обложки нет';ed.hidden=true;dl.hidden=true;
+    }
+  }
+  function got(r){st.op='set';st.b64=r.b64;st.url=r.url;render();}
+  $('fe-cov-up').onclick=function(){$('fe-cov-file').click();};
+  $('fe-cov-file').onchange=function(){
+    var f=this.files&&this.files[0];this.value='';
+    if(!f)return;
+    if(f.type.indexOf('image/')!==0){toast('Нужен файл-картинка (JPEG, PNG, WebP…)',true);return;}
+    if(f.size>30*1024*1024){toast('Картинка больше 30 МБ',true);return;}
+    var fr=new FileReader();
+    fr.onload=function(){
+      var im=new Image();
+      im.onload=function(){st.src={img:im,url:fr.result,type:f.type};openCrop(st.src,got);};
+      im.onerror=function(){toast('Не удалось открыть картинку этого формата',true);};
+      im.src=fr.result;
+    };
+    fr.onerror=function(){toast('Не удалось прочитать файл',true);};
+    fr.readAsDataURL(f);
+  };
+  $('fe-cov-ed').onclick=function(){if(st.src)openCrop(st.src,got);};
+  $('fe-cov-del').onclick=function(){st.op=(st.op===''?'delete':'');render();};
+  render();
+  return {get:function(){return {op:st.op,b64:st.b64};}};
+}
+$('fe-tags').onclick=function(){
+  var it=items();
+  openBox('<h3>Теги</h3><p class="fe-sub">'+sub()+'</p><div class="fe-msg"><span class="fe-spin"></span>Читаю теги…</div><div class="fe-act"><button type="button" id="fe-x">Закрыть</button></div>');
+  $('fe-x').onclick=closeBox;
+  post('/api/files/tags/get',{items:it}).then(function(j){
+    if(!j||!j.ok){msg(esc((j&&j.error)||'ошибка'),true);return;}
+    if(!j.readable){msg('В выбранном нет файлов с поддерживаемыми тегами (MP3, FLAC, M4A)'+(j.unsupported?' — пропущено: '+j.unsupported:'')+'.',true);return;}
+    var multi=j.readable>1,h='<h3>Теги</h3><p class="fe-sub">'+(multi?'Файлов: '+j.readable+(j.truncated?' (показаны первые '+j.count+')':''):esc(j.names[0]))+(j.unsupported?' · без поддержки тегов: '+j.unsupported:'')+(multi?'<br>Пустые поля «‹разные›» не изменятся, пока вы их не заполните.':'')+'</p><div class="fe-grid">';
+    j.fields.forEach(function(k){
+      var v=j.common[k],mixed=(v===null);
+      h+='<div'+((k==='comment'||k==='title'||k==='albumartist')?' class="fe-wide"':'')+'><label class="fe-f" for="fe-t-'+k+'">'+esc(j.labels[k])+'</label><input type="text" data-k="'+k+'" id="fe-t-'+k+'" value="'+esc(mixed?'':v)+'"'+(mixed?' placeholder="‹разные›"':'')+'></div>';
+    });
+    h+='</div>';
+    h+='<div class="fe-cover"><div class="fe-cov-img" id="fe-cov-img"></div><div class="fe-cov-side"><label class="fe-f" style="margin:0">Обложка</label><div class="fe-cov-st" id="fe-cov-st"></div>'
+      +'<div class="fe-cov-btns"><button type="button" id="fe-cov-up">Загрузить…</button><button type="button" id="fe-cov-ed" hidden>Изменить размер</button><button type="button" id="fe-cov-del" class="fe-danger"></button></div></div>'
+      +'<input type="file" id="fe-cov-file" accept="image/*" hidden></div>';
+    if(multi){
+      h+='<label class="fe-opt"><input type="checkbox" id="fe-num"> Пронумеровать треки по порядку, начиная с <input type="number" id="fe-ns" value="1" min="0" style="max-width:70px"></label>'
+        +'<label class="fe-opt"><input type="checkbox" id="fe-nt"> добавить общее число («3/12»)</label>';
+    }
+    h+='<label class="fe-opt"><input type="checkbox" id="fe-fn"> Заполнить из имени файла: <input type="text" id="fe-fp" value="%artist% - %title%"></label>'
+      +'<div class="fe-msg"></div><div class="fe-act"><button type="button" id="fe-x">Отмена</button><button type="button" id="fe-go">Сохранить</button></div>';
+    box.innerHTML=h;
+    $('fe-x').onclick=closeBox;
+    var changed={},cov=coverEditor(j);
+    Array.prototype.forEach.call(box.querySelectorAll('input[data-k]'),function(inp){inp.addEventListener('input',function(){changed[inp.getAttribute('data-k')]=inp.value;});});
+    $('fe-go').onclick=function(){
+      var d={items:it,changes:JSON.stringify(changed)};
+      if($('fe-fn').checked)d.fromname=$('fe-fp').value;
+      if($('fe-num')&&$('fe-num').checked){d.number='1';d.number_start=$('fe-ns').value||'1';if($('fe-nt').checked)d.number_total='1';}
+      var co=cov.get();
+      if(co.op==='delete')d.cover='delete';else if(co.op==='set'){d.cover='set';d.cover_data=co.b64;}
+      if(!Object.keys(changed).length&&!d.fromname&&!d.number&&!d.cover){msg('Ничего не изменено');return;}
+      busy(true,d.cover==='set'?'Записываю теги и обложку…':'Записываю теги…');
+      post('/api/files/tags/set',d).then(function(r){
+        if(r&&r.ok){closeBox();toast('Теги записаны: '+r.done+(r.skipped?' (пропущено без поддержки: '+r.skipped+')':''));if(d.cover)setTimeout(reload,700);}
+        else{busy(false);msg(esc('Записано: '+((r&&r.done)||0)+(r&&r.nfailed?', ошибок: '+r.nfailed:''))+'<br>'+(r&&r.failed&&r.failed.length?errList(r.failed):esc((r&&r.error)||'ошибка')),true);}
+      }).catch(function(){busy(false);msg('Нет связи с сервером',true);});
+    };
+  }).catch(function(){msg('Нет связи с сервером',true);});
+};
+document.addEventListener('click',function(e){   /* быстрый ✎ на строке: папка — переименовать, трек — теги */
+  var q=e.target.closest&&e.target.closest('.fe-q');if(!q)return;
+  var row=q.closest('[data-cid]');if(!row)return;
+  rows().forEach(function(r){var c=r.querySelector('.fe-sel');if(c)c.checked=(r===row);});upd();
+  (q.getAttribute('data-act')==='ren'?$('fe-ren'):$('fe-tags')).click();
+});
+window.feSet=function(on){setEdit(!!on);};   /* управляет страница «Воспроизведение» (кнопка «Редактировать») */
+window.feState=function(){return {editable:true,on:body.classList.contains('fe-on')};};
+try{if(sessionStorage.getItem('fe-on')==='1')setEdit(true);}catch(e){}
+})();
 """
 
 
@@ -6667,7 +7989,19 @@ class WebUIHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         qs = parse_qs(urlparse(self.path).query)
         _REQ.brand = ("yamaha" if path.startswith(("/yamaha", "/api/yamaha")) else
+                      "pioneer" if path.startswith(("/pioneer", "/api/pioneer")) else
+                      "denon" if path.startswith(("/denon", "/api/denon")) else
                       "onkyo" if path.startswith(("/onkyo", "/api/onkyo")) else None)
+        if path in ("/api/pioneer/live", "/api/pioneer/status"):
+            path = path.replace("/pioneer/", "/onkyo/")
+            if not _brand_on("pioneer"):
+                self._send_json({"ok": False, "online": False, "disabled": True})
+                return
+        if path in ("/api/denon/live", "/api/denon/status"):
+            path = path.replace("/denon/", "/onkyo/")
+            if not _brand_on("denon"):
+                self._send_json({"ok": False, "online": False, "disabled": True})
+                return
         if path in ("/api/yamaha/live", "/api/yamaha/status"):
             path = path.replace("/yamaha/", "/onkyo/")           # те же ручки, менеджер выбирается по разделу
             if not _brand_on("yamaha"):
@@ -6727,18 +8061,25 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_html(_page("Статистика", _stats_body(year=yr, month=(qs.get("month") or [""])[0]), active="stats"))
             return
         if path == "/radio-history":
-            self._send_html(_page("История эфира", _radiohist_body(), active="radiohist"))
+            self._send_html(_page("Ротация радио", _radiohist_body(), active="radiohist"))
             return
         if path in ("/", "/status"):
             self._send_html(_page("Статус", _status_body(), active="status"))
             return
         if path == "/player":
             if not _eiscp_enabled():
-                self._send_html(_page("Сейчас играет", _eiscp_disabled_card(), active="settings"))
+                self._send_html(_page("Воспроизведение", _eiscp_disabled_card(), active="settings"))
                 return
             from .player_page import PLAYER_BODY
             _dl_cfg = json.dumps({"enabled": _dl_enabled(), "sites": _dl_sites()}, ensure_ascii=False).replace("</", "<\\/")
-            self._send_html(_page("Сейчас играет", PLAYER_BODY.replace("__DL_CFG__", _dl_cfg), active="player"))
+            # ?cat=<query каталога> — открыть вкладку «Каталоги» сразу на нужной папке (старые закладки /browse)
+            _cat = (qs.get("cat") or [""])[0]
+            _cat_init = json.dumps(_cat, ensure_ascii=False).replace("</", "<\\/")
+            _np0 = json.dumps(_np_snapshot(), ensure_ascii=False).replace("</", "<\\/")
+            self._send_html(_page("Воспроизведение",
+                                  PLAYER_BODY.replace("__DL_CFG__", _dl_cfg).replace("__CAT_INIT__", _cat_init)
+                                  .replace("__NP_INIT__", _np0),
+                                  active="player"))
             return
         if path == "/api/lyrics":
             q = lambda k: (qs.get(k) or [""])[0]
@@ -6753,22 +8094,65 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_json(_queue_for_host((qs.get("host") or [""])[0]) if _eiscp_enabled()
                             else {"ok": False, "reason": "удалённое управление выключено"})
             return
+        if path == "/api/queue/path":
+            self._send_json(_queue_path_for_host((qs.get("host") or [""])[0]) if _eiscp_enabled()
+                            else {"ok": False})
+            return
+        if path == "/api/files/cover":
+            real = _fe_resolve((qs.get("cid") or [""])[0], _fe_roots()) if (_fe_enabled() and _fe_lib() is not None) else None
+            data = None
+            if real and os.path.isfile(real):
+                from . import tagedit as _te
+                try:
+                    data = _te.read_cover(real)
+                except Exception:   # noqa: BLE001
+                    data = None
+            if not data:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            from .covers import sniff_mime as _sm
+            self.send_response(200)
+            self.send_header("Content-Type", _sm(data) or "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/files/search":
+            try:
+                self._send_json(_api_files_search((qs.get("q") or [""])[0]))
+            except Exception as e:   # noqa: BLE001
+                log.exception("files search")
+                self._send_json({"ok": False, "error": str(e)})
+            return
         if path == "/api/queue/browse":
             self._send_json(_queue_browse((qs.get("host") or [""])[0], (qs.get("dir") or [""])[0])
                             if _eiscp_enabled()
                             else {"ok": False, "reason": "удалённое управление выключено"})
             return
-        if path in ("/onkyo", "/yamaha"):
-            if not _brand_on("yamaha" if path == "/yamaha" else "onkyo"):
+        if path in ("/onkyo", "/yamaha", "/pioneer", "/denon"):
+            if not _brand_on({"/yamaha": "yamaha", "/pioneer": "pioneer", "/denon": "denon"}.get(path, "onkyo")):
                 self._send_html(_page("Ресивер", _eiscp_disabled_card(), active="settings"))
                 return
             self._send_html(_rx_page())
             return
         if path == "/browse" and not _eiscp_enabled():
-            self._send_html(_page("Каталоги", _eiscp_disabled_card(), active="settings"))
+            self._send_html(_page("Каталоги", _eiscp_disabled_card(), active="settings",
+                                  embed=(qs.get("embed") or [""])[0] == "1"))
             return
-        if path in ("/api/onkyo/status", "/api/onkyo/live", "/api/nowplaying") and not _eiscp_enabled():
+        if path in ("/api/onkyo/status", "/api/onkyo/live", "/api/nowplaying") and not (
+                _brand_on(_REQ.brand) if _REQ.brand else _eiscp_enabled()):
             self._send_json({"ok": False, "online": False, "disabled": True})
+            return
+        if path == "/browse" and (qs.get("embed") or [""])[0] != "1":
+            # отдельной вкладки «Каталоги» больше нет: старые ссылки ведут в «Воспроизведение» → «Каталоги»
+            _cq = urlencode({k: v[0] for k, v in qs.items() if k in ("id", "start", "all", "dl") and v})
+            self.send_response(302)
+            self.send_header("Location", "/player?cat=" + quote(_cq, safe=""))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if path == "/browse":
             oid = (qs.get("id") or ["0"])[0]
@@ -6778,8 +8162,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 st_ = 0
             all_ = (qs.get("all") or [""])[0] == "1"
             dl_ = (qs.get("dl") or [""])[0] == "1"
-            self._send_html(_page("Каталоги", _browse_body(oid, start=st_, sync=not all_, all_items=all_, dl_auto=dl_),
-                                  active="browse"))
+            self._send_html(_page("Каталоги", _browse_body(oid, start=st_, sync=not all_, all_items=all_, dl_auto=dl_,
+                                                           embed=True),
+                                  active="player", embed=True))
             return
         if path == "/api/onkyo/status":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
@@ -6791,16 +8176,18 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/nowplaying":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
-            self._send_json(_untranslit(_enrich_now_cover(_onkyo.manager.now_playing())))
+            _np = _untranslit(_enrich_now_year(_enrich_now_cover(_apply_input_state(_onkyo.manager.now_playing()))))
+            _np_remember(_np)
+            self._send_json(_np)
             return
         if path == "/settings":
             self._send_html(_page("Настройки", _settings_body(), active="settings"))
             return
         if path == "/usb":
             self._send_html(_page(
-                "Плейлисты USB",
+                "Локальные плейлисты",
                 _usb_body(edit_pid=(qs.get("edit") or [""])[0], new=bool(qs.get("new"))),
-                active="usb",
+                active="settings",
             ))
             return
         if path == "/api/usb/ls":
@@ -6813,7 +8200,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/radio":
             view_pid = (qs.get("pl") or [""])[0]
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), active="settings"))
             return
         if path == "/search" and (qs.get("pick") or [""])[0]:
             self._send_html(_page("Поиск", _search_pick_body((qs.get("q") or [""])[0]), active="search"))
@@ -6893,9 +8280,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        _REQ.brand = "yamaha" if path.startswith("/yamaha/") else "onkyo" if path.startswith("/onkyo/") else None
+        _REQ.brand = ("yamaha" if path.startswith("/yamaha/") else "pioneer" if path.startswith("/pioneer/")
+                      else "denon" if path.startswith("/denon/")
+                      else "onkyo" if path.startswith("/onkyo/") else None)
         if path.startswith("/yamaha/"):
             path = "/onkyo/" + path[len("/yamaha/"):]            # те же ручки, менеджер выбирается по разделу
+        elif path.startswith("/pioneer/"):
+            path = "/onkyo/" + path[len("/pioneer/"):]
+        elif path.startswith("/denon/"):
+            path = "/onkyo/" + path[len("/denon/"):]
         elif path.startswith("/rx/"):
             path = "/onkyo/" + path[len("/rx/"):]                # без привязки к марке (плеер): ресивер в сети
         if _REQ.brand and not _brand_on(_REQ.brand):
@@ -6905,6 +8298,26 @@ class WebUIHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         form = {k: (v[0] if v else "") for k, v in parse_qs(raw, keep_blank_values=True).items()}
 
+        if path == "/api/files/play":
+            if not _eiscp_enabled():
+                self._send_json({"ok": False, "error": "удалённое управление выключено"})
+                return
+            try:
+                self._send_json(_files_play(form.get("cid") or ""))
+            except Exception as e:   # noqa: BLE001
+                log.exception("files play")
+                self._send_json({"ok": False, "error": str(e)})
+            return
+        if path.startswith("/api/files/"):
+            if not _fe_origin_ok(self):
+                self._send_json({"ok": False, "error": "запрос отклонён (чужой источник)"}, 403)
+                return
+            try:
+                self._send_json(_fe_handle(path, form))
+            except Exception as e:   # noqa: BLE001
+                log.exception("files edit")
+                self._send_json({"ok": False, "error": str(e)})
+            return
         if path == "/api/radio/play":
             if not _eiscp_enabled():
                 self._send_json({"ok": False, "error": "удалённое управление выключено"})
@@ -6926,7 +8339,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(e)})
             return
 
-        if (path.startswith("/onkyo/") or path == "/browse/play") and not _eiscp_enabled():
+        if (path.startswith("/onkyo/") or path == "/browse/play") and not (
+                _brand_on(_REQ.brand) if _REQ.brand else _eiscp_enabled()):
             if form.get("ajax"):
                 self._send_json({"ok": False, "error": "удалённое управление выключено"})
             else:
@@ -6960,7 +8374,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
         if path == "/onkyo/select":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
             host = (form.get("host") or "").strip()
-            _dport = 80 if _rx_brand() == "yamaha" else 60128
+            _dport = {"yamaha": 80, "pioneer": 8102, "denon": 23}.get(_rx_brand(), 60128)
             try:
                 port = int(form.get("port") or _dport)
             except ValueError:
@@ -7024,7 +8438,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                         log.warning("play failed: %s", flash)
                 finally:
                     _PLAY_LOCK.release()
-            self._send_html(_page("Каталоги", _browse_body(parent, flash=flash, start=start), flash=flash, active="browse"))
+            emb = form.get("embed") == "1"
+            self._send_html(_page("Каталоги", _browse_body(parent, flash=flash, start=start, embed=emb),
+                                  flash=flash, active="player", embed=emb))
             return
 
         if path == "/current/delete":
@@ -7245,7 +8661,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 rh = _st.get_radio_history()
                 if rh is not None:
                     rh.clear()
-                self._send_html(_page("История эфира", _radiohist_body(), flash="История эфира очищена", active="radiohist"))
+                self._send_html(_page("Ротация радио", _radiohist_body(), flash="Ротация радио очищена", active="radiohist"))
                 return
             cfg = _cfg()
             cur = _st.clean_settings(cfg.get("stats"))
@@ -7259,7 +8675,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 _STATE["cfg"] = cfg
             except Exception as e:
                 msg = f"Ошибка сохранения: {e}"
-            self._send_html(_page("История эфира", _radiohist_body(), flash=msg, active="radiohist"))
+            self._send_html(_page("Ротация радио", _radiohist_body(), flash=msg, active="radiohist"))
             return
 
         if path == "/usb/folder":
@@ -7278,7 +8694,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     tree.files.set_playlist_folders(cfg["files"]["playlists_folder"])
             except Exception as e:
                 msg = f"Ошибка сохранения: {e}"
-            self._send_html(_page("Плейлисты USB", _usb_body(), flash=msg, active="usb"))
+            self._send_html(_page("Локальные плейлисты", _usb_body(), flash=msg, active="settings"))
             return
 
         if path == "/usb/shuffle":
@@ -7314,15 +8730,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
             tree = _STATE.get("tree")
             files = getattr(tree, "files", None) if tree is not None else None
             if files is None:
-                self._send_html(_page("Плейлисты USB", _usb_body(), flash="Ошибка: USB не настроен", active="usb"))
+                self._send_html(_page("Локальные плейлисты", _usb_body(), flash="Ошибка: USB не настроен", active="settings"))
                 return
             items = [ln.strip() for ln in (form.get("items") or "").splitlines() if ln.strip()]
             pl, err = files.save_playlist(form.get("title") or "", items, pid=(form.get("pid") or "").strip())
             if err:
                 self._send_html(_page(
-                    "Плейлисты USB",
+                    "Локальные плейлисты",
                     _usb_body(edit_pid=(form.get("pid") or "").strip(), new=not form.get("pid")),
-                    flash=f"Ошибка: {err}", active="usb",
+                    flash=f"Ошибка: {err}", active="settings",
                 ))
                 return
             try:
@@ -7330,8 +8746,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._send_html(_page(
-                "Плейлисты USB", _usb_body(),
-                flash=f"Плейлист «{pl.title}» сохранён: {len(pl.tracks)} треков", active="usb",
+                "Локальные плейлисты", _usb_body(),
+                flash=f"Плейлист «{pl.title}» сохранён: {len(pl.tracks)} треков", active="settings",
             ))
             return
 
@@ -7345,8 +8761,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._send_html(_page(
-                "Плейлисты USB", _usb_body(),
-                flash=(f"Ошибка: {err}" if err else "Плейлист удалён"), active="usb",
+                "Локальные плейлисты", _usb_body(),
+                flash=(f"Ошибка: {err}" if err else "Плейлист удалён"), active="settings",
             ))
             return
 
@@ -7373,7 +8789,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ok, msg = radio.add_station(pid, name, url)
             else:
                 ok, msg = False, "Радио не инициализировано"
-            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/remove":
@@ -7387,7 +8803,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ok, msg = radio.remove_station(pid, idx)
             else:
                 ok, msg = False, "Радио не инициализировано"
-            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/edit":
@@ -7403,7 +8819,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ok, msg = radio.edit_station(pid, idx, name, url)
             else:
                 ok, msg = False, "Радио не инициализировано"
-            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/move":
@@ -7424,7 +8840,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ok, msg = radio.move_station(pid, idx, new_idx)
             else:
                 ok, msg = False, "Радио не инициализировано"
-            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/create":
@@ -7434,7 +8850,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ok, msg = radio.create_playlist(title)
             else:
                 ok, msg = False, "Радио не инициализировано"
-            self._send_html(_page("Радио", _radio_body(), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(), flash=msg, active="settings"))
             return
 
         if path == "/radio/proxy":
@@ -7460,7 +8876,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 msg = "Проксирование радио включено. «Ваше популярное радио» можно включить в своей карточке"
             else:
                 msg = "Проксирование радио выключено. «Ваше популярное радио» тоже выключено"
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/proxy_retries":
@@ -7480,7 +8896,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 log.warning("save radio proxy_retries: %s", e)
                 msg = f"Не удалось записать config.yaml: {e}"
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/popular_enable":
@@ -7502,7 +8918,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log.warning("save popular_enabled: %s", e)
                 msg = "«Ваше популярное радио» включено" if want else "«Ваше популярное радио» выключено"
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/popular":
@@ -7532,7 +8948,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             pop = getattr(radio, "popular", None) if radio else None
             if pop is not None:
                 pop.configure(min_minutes=mins, keep_days=days)
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
         if path == "/radio/auto_mp3":
@@ -7554,7 +8970,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 if enabled else
                 "Авто-суффикс ?.mp3 выключен"
             )
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="radio"))
+            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
         if path == "/logs/clear":
@@ -7875,6 +9291,23 @@ class WebUIHandler(BaseHTTPRequestHandler):
             cfg["remote_control"]["yamaha"] = _b("rc_yamaha")
             cfg["remote_control"]["yamaha_sync"] = _b("rc_yamaha_sync")
             cfg["remote_control"]["yamaha_sync_wait"] = _b("rc_yamaha_sync_wait")
+            cfg["remote_control"]["pioneer"] = _b("rc_pioneer")
+            from .pioneer_codes import GENERATIONS as _PG
+            _g = (form.get("rc_pioneer_gen") or "all").upper()
+            cfg["remote_control"]["pioneer_generation"] = _g if _g in _PG else "all"
+            try:
+                cfg["remote_control"]["pioneer_max_db"] = max(-60.0, min(12.0, float(
+                    (form.get("rc_pioneer_max_db") or "0").replace(",", "."))))
+            except ValueError:
+                cfg["remote_control"]["pioneer_max_db"] = 0.0
+            cfg["remote_control"]["denon"] = _b("rc_denon")
+            cfg["remote_control"]["denon_sync"] = _b("rc_denon_sync")
+            cfg["remote_control"]["denon_sync_wait"] = _b("rc_denon_sync_wait")
+            try:
+                cfg["remote_control"]["denon_max_db"] = max(-60.0, min(18.0, float(
+                    (form.get("rc_denon_max_db") or "0").replace(",", "."))))
+            except ValueError:
+                cfg["remote_control"]["denon_max_db"] = 0.0
 
             # --- загрузки ---
             _dl_dir = (form.get("dl_dir") or "").strip()
@@ -7982,7 +9415,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             roots_raw = form.get("files_roots") or ""
             roots = [ln.strip() for ln in roots_raw.replace(",", "\n").splitlines() if ln.strip()]
             cfg["files"]["roots"] = roots
-            # playlists_folder теперь правится в разделе «Плейлисты USB»;
+            # playlists_folder теперь правится в разделе «Локальные плейлисты»;
             # из этой формы трогаем только если поле пришло (старые вкладки)
             if form.get("files_playlists_folder") is not None:
                 pl_raw = form.get("files_playlists_folder") or ""
@@ -8161,13 +9594,17 @@ def start_webui(host: str, port: int) -> ThreadingHTTPServer:
     t.start()
     threading.Thread(target=_log_autoclean_loop, name="log-autoclean", daemon=True).start()
     any_on = False
-    for name in ("onkyo", "yamaha"):
+    for name in _BRANDS:
         if not _brand_on(name):
             continue
         any_on = True
         try:
             mgr = _rx_module(name).manager
             mgr.announce_ip = _STATE.get("announce_ip") or ""
+            if name == "pioneer":
+                _pioneer_apply_cfg(mgr)
+            elif name == "denon":
+                _denon_apply_cfg(mgr)
             try:
                 mgr.state_dir = os.path.dirname(os.path.abspath(_config_path())) or "."
             except Exception:
@@ -8175,6 +9612,8 @@ def start_webui(host: str, port: int) -> ThreadingHTTPServer:
             mgr.start_auto(interval=45.0)
         except Exception as e:
             log.warning("%s auto-discovery: %s", name, e)
+    if any_on:
+        _start_input_stats()
     if not any_on:
         log.info("Удалённое управление ресивером выключено — поиск ресивера не запускается")
     log.info("Web UI at http://%s:%s", host if host != "0.0.0.0" else "0.0.0.0", port)

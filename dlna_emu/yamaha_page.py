@@ -365,14 +365,14 @@ def yamaha_body(flash: str = "") -> str:
     <div class="okpad">
       {_btn("repeat", "🔁 Повтор")}{_btn("shuffle", "🔀 Случайно")}{_btn("status", "⟳ Статус")}
     </div>
-    <div class="okpad" data-proto="yxc">
+    <div class="okpad two" data-proto="yxc">
       {_btn("play_queue", "📋 Очередь", "ghost")}{_btn("queue_clear", "🗑 Очистить", "ghost")}
       {_btn("dist_info", "🔗 Link", "ghost")}{_btn("signal", "📶 Signal", "ghost")}
     </div>
-    <div class="okpad" data-proto="xml">
+    <div class="okpad two" data-proto="xml">
       {_btn("list_info", "📂 Список", "ghost")}{_btn("status", "⟳ Статус", "ghost")}
     </div>
-    <p class="muted" style="margin:8px 0 0;font-size:12.5px">Текущий трек, обложка и позиция — на странице «Сейчас играет».</p>
+    <p class="muted" style="margin:8px 0 0;font-size:12.5px">Текущий трек, обложка и позиция — на странице «Воспроизведение».</p>
   </div>
 
   <div class="okpane">

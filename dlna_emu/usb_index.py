@@ -79,6 +79,8 @@ class UsbIndex:
         self._mcache: "OrderedDict[Tuple[str, str], Tuple[int, Optional[str], float]]" = OrderedDict()
         self._meta_cache: "OrderedDict[Tuple[str, str], Tuple[str, str, str]]" = OrderedDict()
         self._inflight: set = set()
+        self._hay_key: Optional[tuple] = None
+        self._hay: List[Tuple[str, str, str]] = []
         self._wake = threading.Event()
         self._deep_next = False
         self._thread: Optional[threading.Thread] = None
@@ -372,6 +374,40 @@ class UsbIndex:
         if not best:
             return None
         return {"path": best[1], **best[2]}
+
+    # ------------------------------------------------------------ поиск по базе (быстрый поиск по локальным файлам)
+    @staticmethod
+    def _fold(s: str) -> str:
+        return (s or "").lower().replace("ё", "е")
+
+    def search(self, tokens: List[str], limit: int = 150) -> Tuple[List[dict], int]:
+        """Поиск без обхода накопителя: каждое слово должно встретиться в пути (от корня), исполнителе, названии или альбоме.
+        Слова уже приведены к нижнему регистру (ё = е). Возвращает ([{path, ...запись}], сколько найдено всего);
+        сначала те, где все слова есть в имени файла / исполнителе / названии."""
+        toks = [self._fold(t) for t in tokens if t]
+        if not toks:
+            return [], 0
+        roots = sorted(self.roots(), key=len, reverse=True)
+        with self._lock:
+            key = (self.version, len(self._files), tuple(roots))
+            if self._hay_key != key:
+                rows = []
+                for p, rec in self._files.items():
+                    rel = p
+                    for r in roots:
+                        if p.startswith(r + os.sep):
+                            rel = p[len(r) + 1:]
+                            break
+                    head = self._fold(" ".join((os.path.splitext(os.path.basename(p))[0], rec.get("a") or "", rec.get("t") or "")))
+                    rows.append((p, head, self._fold(rel + " " + (rec.get("a") or "") + " " + (rec.get("t") or "")
+                                                     + " " + (rec.get("al") or ""))))
+                self._hay, self._hay_key = rows, key
+            rows = self._hay
+            hits = [(0 if all(t in head for t in toks) else 1, len(head), p)
+                    for p, head, hay in rows if all(t in hay for t in toks)]
+            hits.sort()
+            out = [{"path": p, **self._files[p]} for _r, _l, p in hits[:limit] if p in self._files]
+        return out, len(hits)
 
     # ------------------------------------------------------------ метаданные играющего трека
     def _track_meta(self, site: str, tid: str, ip: str, net: bool) -> Optional[Tuple[str, str, str]]:

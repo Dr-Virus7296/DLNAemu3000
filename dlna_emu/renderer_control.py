@@ -239,6 +239,49 @@ def control(ip: str, action: str) -> Tuple[bool, str]:
     return True, "OK"
 
 
+def _hms_str(sec: int) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def _hms_sec(t: str) -> Optional[int]:
+    m = re.match(r"^\s*(?:(\d+):)?(\d+):(\d+)(?:\.\d+)?\s*$", t or "")
+    if not m:
+        return None
+    return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+
+def _tag(xml: str, name: str) -> str:
+    m = re.search(rf"<{name}>(.*?)</{name}>", xml or "", re.S)
+    return (m.group(1) if m else "").strip()
+
+
+def seek(ip: str, sec: int) -> Tuple[bool, str]:
+    """Перемотка на sec секунд от начала трека (AVTransport Seek REL_TIME)."""
+    r = ensure_renderer(ip)
+    if not r:
+        return False, "MediaRenderer ресивера не найден в сети"
+    body = f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{_hms_str(sec)}</Target>"
+    ok, msg = _soap(r["avt_url"], "AVTransport", "Seek", body)
+    if not ok:
+        return False, msg
+    return True, "OK"
+
+
+def position_info(ip: str) -> Optional[dict]:
+    """{state, pos, dur} по UPnP (None — рендерер недоступен или ничего не играет)."""
+    r = ensure_renderer(ip)
+    if not r:
+        return None
+    ok, xml = _soap(r["avt_url"], "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+    state = _tag(xml, "CurrentTransportState") if ok else ""
+    ok2, xml2 = _soap(r["avt_url"], "AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>")
+    if not ok and not ok2:
+        return None
+    return {"state": state, "pos": _hms_sec(_tag(xml2, "RelTime")) if ok2 else None,
+            "dur": _hms_sec(_tag(xml2, "TrackDuration")) if ok2 else None}
+
+
 def start_background_scan() -> None:
     global _SCAN_STARTED
     if _SCAN_STARTED:
