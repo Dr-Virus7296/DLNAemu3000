@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger("dlna_emu.radio")
+
+
+# Виртуальный плейлист «Недавние» (Radio → vTuner): станции, запущенные на ресивере из vTuner.
+# Id начинается с «_», поэтому не может совпасть с id файла (_safe_id убирает «_» по краям).
+VTUNER_PID = "_vtuner"
+VTUNER_TITLE = "🔎 Недавние"
+VTUNER_RECENT_MAX = 20
 
 
 @dataclass
@@ -30,49 +39,6 @@ class RadioPlaylist:
 def _safe_id(name: str) -> str:
     s = re.sub(r"[^\w\-]+", "_", name, flags=re.UNICODE).strip("_")
     return s or "playlist"
-
-
-_AUDIO_EXTS = (".mp3", ".aac", ".ogg", ".m4a", ".flac", ".wav", ".opus", ".m3u", ".m3u8")
-
-
-def _ensure_mp3_suffix(url: str) -> str:
-    """Суффикс ?.mp3 для совместимости с ресиверами, если в path нет аудио-расширения.
-
-    Правильный вид:  https://host/stream?.mp3
-    Неверно:        …stream.mp3?  …stream??.mp3  …stream?.mp3?
-    """
-    url = (url or "").strip()
-    if not url:
-        return url
-
-    # Убрать хвосты от прошлых кривых преобразований
-    while True:
-        low = url.lower()
-        if low.endswith("?.mp3?"):
-            url = url[:-1]  # ?.mp3? → ?.mp3
-            continue
-        if low.endswith("??.mp3"):
-            url = url[:-6] + "?.mp3"  # ??.mp3 (6 символов) → ?.mp3
-            continue
-        if low.endswith(".mp3?"):
-            url = url[:-1]  # .mp3? → .mp3
-            continue
-        if low.endswith("?") and not low.endswith("?.mp3"):
-            url = url[:-1]
-            continue
-        break
-
-    if url.lower().endswith("?.mp3"):
-        return url
-
-    path = url.split("?", 1)[0].rstrip("/")
-    lower_path = path.lower()
-    if any(lower_path.endswith(ext) for ext in _AUDIO_EXTS):
-        # Уже есть расширение в path — сохраняем URL (с query, если есть)
-        return url if "?" in url else path
-
-    # Нет аудио-расширения → ровно ?.mp3 в конце
-    return path + "?.mp3"
 
 
 def parse_m3u(path: Path) -> List[RadioStation]:
@@ -146,15 +112,14 @@ class RadioLibrary:
         self,
         folder: str,
         reload_on_browse: bool = True,
-        auto_mp3_suffix: bool = True,
         proxy: bool = True,
         proxy_retries: int = 5,
     ):
         self.folder = resolve_radio_folder(folder)
         self.reload_on_browse = reload_on_browse
-        self.auto_mp3_suffix = bool(auto_mp3_suffix)
-        # True: поток станции идёт через эмулятор; False: редирект 302 на станцию
-        self.proxy = bool(proxy)
+        # Радио ВСЕГДА идёт через эмулятор (он сам поднимает поток); параметр proxy оставлен
+        # только для совместимости со старым config.yaml и игнорируется
+        self.proxy = True
         # Повторы при таймауте/обрыве потока станции (0 — не повторять)
         self.proxy_retries = clamp_proxy_retries(proxy_retries)
         # «Ваше популярное радио» (RadioPopular) — подключается в run_server
@@ -163,6 +128,10 @@ class RadioLibrary:
         self.popular_enabled = True
         self._playlists: Dict[str, RadioPlaylist] = {}
         self._mtime: float = 0.0
+        # «vTuner (недавние)» — путь к json задаёт run_server (рядом с config.yaml); без пути живёт только в памяти
+        self.vtuner_file: str = ""
+        self._vt_recent: List[RadioStation] = []
+        self._vt_lock = threading.Lock()
         self.reload()
 
     def reload(self) -> None:
@@ -216,15 +185,66 @@ class RadioLibrary:
         return list(self._playlists.values())
 
     def get_playlist(self, pid: str) -> Optional[RadioPlaylist]:
+        if pid == VTUNER_PID:
+            return self.vtuner_playlist()
         self.maybe_reload()
         return self._playlists.get(pid)
 
-    def popular_active(self) -> bool:
-        """Работает ли «Ваше популярное радио»: нужна галка И проксирование радио.
+    # ---------- «vTuner (недавние)» ----------
 
-        Без проксирования эмулятор не видит, сколько вы слушаете станцию.
-        """
-        return self.popular is not None and bool(self.popular_enabled) and bool(self.proxy)
+    def load_vtuner_recent(self, path: str) -> None:
+        """Подключить файл с недавними станциями vTuner и прочитать его."""
+        self.vtuner_file = path or ""
+        if not self.vtuner_file:
+            return
+        try:
+            with open(self.vtuner_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            items = [RadioStation(name=str(d.get("name") or ""), url=str(d.get("url") or ""),
+                                  playlist=VTUNER_PID, logo=str(d.get("logo") or ""))
+                     for d in (data if isinstance(data, list) else [])
+                     if isinstance(d, dict) and str(d.get("url") or "").startswith(("http://", "https://"))]
+            with self._vt_lock:
+                self._vt_recent = items[:VTUNER_RECENT_MAX]
+        except FileNotFoundError:
+            pass
+        except Exception as e:                      # noqa: BLE001
+            log.warning("vtuner recent: %s", e)
+
+    def _save_vtuner_recent(self) -> None:
+        if not self.vtuner_file:
+            return
+        try:
+            tmp = self.vtuner_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump([{"name": s.name, "url": s.url, "logo": s.logo} for s in self._vt_recent],
+                          f, ensure_ascii=False, indent=1)
+            import os as _os
+            _os.replace(tmp, self.vtuner_file)
+        except Exception as e:                      # noqa: BLE001
+            log.warning("vtuner recent save: %s", e)
+
+    def vtuner_playlist(self) -> Optional[RadioPlaylist]:
+        """Виртуальный плейлист (None, если пуст — тогда папки на ресивере нет)."""
+        with self._vt_lock:
+            if not self._vt_recent:
+                return None
+            return RadioPlaylist(id=VTUNER_PID, title=VTUNER_TITLE, path="", stations=list(self._vt_recent))
+
+    def vtuner_remember(self, name: str, url: str, logo: str = "") -> int:
+        """Поставить станцию первой в «vTuner (недавние)». Возвращает её индекс (0).
+        URL сохраняется как есть."""
+        url = (url or "").strip()
+        with self._vt_lock:
+            rest = [s for s in self._vt_recent if s.url != url]
+            self._vt_recent = [RadioStation(name=(name or url).strip(), url=url, playlist=VTUNER_PID,
+                                            logo=logo or "")] + rest[:VTUNER_RECENT_MAX - 1]
+            self._save_vtuner_recent()
+        return 0
+
+    def popular_active(self) -> bool:
+        """Работает ли «Ваше популярное радио» (радио всегда идёт через эмулятор — нужна только галка)."""
+        return self.popular is not None and bool(self.popular_enabled)
 
     def popular_stations(self) -> List[Tuple[str, int, RadioStation]]:
         """Станции «Ваше популярное радио»: (id плейлиста, индекс, станция) по убыванию популярности.
@@ -253,8 +273,8 @@ class RadioLibrary:
 
     # ---------- управление станциями через WEB ----------
 
-    def add_station(self, pid: str, name: str, url: str) -> Tuple[bool, str]:
-        """Добавить станцию в существующий M3U-плейлист. URL получает .mp3 при необходимости."""
+    def add_station(self, pid: str, name: str, url: str, logo: str = "") -> Tuple[bool, str]:
+        """Добавить станцию в существующий M3U-плейлист. URL сохраняется как введён."""
         name = (name or "").strip()
         url = (url or "").strip()
         pid = (pid or "").strip()
@@ -266,8 +286,6 @@ class RadioLibrary:
             return False, "Укажите ссылку на поток"
         if not (url.startswith("http://") or url.startswith("https://")):
             return False, "Ссылка должна начинаться с http:// или https://"
-        if self.auto_mp3_suffix:
-            url = _ensure_mp3_suffix(url)
         self.maybe_reload()
         pl = self._playlists.get(pid)
         if not pl:
@@ -276,7 +294,7 @@ class RadioLibrary:
             if st.url == url:
                 return False, "Такая ссылка уже есть в этом плейлисте"
         stations = list(pl.stations)
-        stations.append(RadioStation(name=name, url=url, playlist=pl.id))
+        stations.append(RadioStation(name=name, url=url, playlist=pl.id, logo=(logo or "").strip()))
         try:
             write_m3u(Path(pl.path), stations)
         except Exception as e:
@@ -316,8 +334,6 @@ class RadioLibrary:
             return False, "Укажите ссылку на поток"
         if not (url.startswith("http://") or url.startswith("https://")):
             return False, "Ссылка должна начинаться с http:// или https://"
-        if self.auto_mp3_suffix:
-            url = _ensure_mp3_suffix(url)
         self.maybe_reload()
         pl = self._playlists.get(pid)
         if not pl or index < 0 or index >= len(pl.stations):
@@ -373,3 +389,21 @@ class RadioLibrary:
             return False, str(e)
         self.reload()
         return True, f"Создан плейлист «{title}»"
+
+    def ensure_playlist(self, title: str) -> Tuple[bool, str, str]:
+        """Найти плейлист по названию или создать новый. Возвращает (ok, сообщение, id плейлиста)."""
+        title = (title or "").strip()
+        if not title:
+            return False, "Укажите название плейлиста", ""
+        fname = re.sub(r"[^\w\-]+", "-", title, flags=re.UNICODE).strip("-") or "playlist"
+        path = self.folder / f"{fname}.m3u"
+        if not path.exists():
+            ok, msg = self.create_playlist(title)
+            if not ok:
+                return False, msg, ""
+        else:
+            self.maybe_reload()
+        for pl in self._playlists.values():
+            if Path(pl.path) == path:
+                return True, f"Плейлист «{pl.title}»", pl.id
+        return False, "Не удалось найти созданный плейлист", ""

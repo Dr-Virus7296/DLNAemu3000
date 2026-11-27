@@ -73,6 +73,16 @@ PLAYER_BODY = r"""
 .rh-row .rt{flex:none;width:3.6em;color:var(--muted);font-family:var(--mono);font-size:12px}
 .rh-row .rn{flex:1;min-width:0;overflow-wrap:anywhere}
 .rh-row.live{background:var(--card2)}
+.rs-fav{margin-left:auto;flex:none;width:32px;height:32px;border-radius:50%;border:1px solid var(--line2);background:transparent;
+  color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:0;display:flex;align-items:center;justify-content:center}
+.rs-fav:hover{color:var(--text);background:var(--card2)}
+.rsf-modal{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+.rsf-box{background:var(--card);border:1px solid var(--line2);border-radius:14px;padding:20px 22px;width:min(440px,100%);max-height:90vh;overflow:auto;color:var(--text)}
+.rsf-box h3{margin:0 0 4px;font-size:17px}
+.rsf-name{color:var(--muted);font-size:13.5px;margin-bottom:12px;overflow-wrap:anywhere}
+.rsf-box label{display:block;margin:10px 0 4px;color:var(--muted);font-size:13.5px}
+.rsf-box select,.rsf-box input{width:100%;box-sizing:border-box;padding:10px 12px}
+.rsf-row{display:flex;gap:10px;margin-top:16px}
 .rs-h{padding:10px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);cursor:pointer;user-select:none}
 .npg-tabs button.on{color:var(--text);background:var(--card2);border-color:var(--line2)}
 .npg-panel{display:none;flex:1;min-height:0;flex-direction:column}
@@ -692,30 +702,128 @@ function loadRHist(){
     if(!box.children.length)$('rhead').textContent=j.station+' \u00b7 названий треков пока нет (нужно проксирование радио и ICY в потоке)';
   }).catch(function(){});
 }
+function rsGroup(box,title,count,open,fill,cls){
+  var h=document.createElement('div');h.className='rs-h';if(cls)h.style.paddingLeft=cls;
+  var wrap=document.createElement('div');wrap.style.display=open?'':'none';
+  var filled=false;
+  function lab(o){h.textContent=(o?'\u25be ':'\u25b8 ')+title+(count==null?'':' ('+count+')');}
+  function run(){if(!filled){filled=true;fill(wrap);}}
+  lab(open);if(open)run();
+  h.onclick=function(){var o=wrap.style.display==='none';wrap.style.display=o?'':'none';lab(o);if(o)run();};
+  box.appendChild(h);box.appendChild(wrap);return wrap;
+}
+function rsSection(box,title){
+  var d=document.createElement('div');d.className='rs-h';d.style.cursor='default';d.style.fontWeight='700';
+  d.style.color='var(--text)';d.textContent=title;box.appendChild(d);
+}
+function rsRow(wrap,name,cur,onclick,fav){
+  var row=document.createElement('div');row.className='qi'+(cur?' cur':' pl');
+  var nx=document.createElement('div');nx.className='qx';nx.textContent=cur?'\u25b6':'';row.appendChild(nx);
+  var tx=document.createElement('div');tx.className='qt';
+  var n=document.createElement('div');n.className='qn';n.textContent=name;tx.appendChild(n);row.appendChild(tx);
+  if(!cur&&onclick)row.onclick=function(){onclick(row);};
+  if(fav){var fb=document.createElement('button');fb.type='button';fb.className='rs-fav';fb.title='\u0412 избранное';
+    fb.textContent='\u2B50';fb.onclick=function(e){e.stopPropagation();fav();};row.appendChild(fb);}
+  wrap.appendChild(row);
+}
+/* окно «⭐ В избранное»: выбрать M3U-плейлист (или создать новый) и добавить станцию из каталога vTuner */
+var rsfModal=null,rsfCur=null;
+function rsfEl(id){return document.getElementById(id);}
+function rsfClose(){if(rsfModal)rsfModal.style.display='none';rsfCur=null;}
+function rsfSync(){var n=rsfEl('rsf-pl').value==='__new__';rsfEl('rsf-new-wrap').style.display=n?'block':'none';if(n)rsfEl('rsf-new').focus();}
+function rsfBuild(){
+  rsfModal=document.createElement('div');rsfModal.className='rsf-modal';rsfModal.style.display='none';
+  rsfModal.innerHTML='<div class="rsf-box" role="dialog" aria-modal="true"><h3>\u2B50 В избранное</h3><div class="rsf-name" id="rsf-name"></div>'
+    +'<label for="rsf-pl">В какой плейлист добавить</label><select id="rsf-pl"></select>'
+    +'<div id="rsf-new-wrap" style="display:none"><label for="rsf-new">Название нового плейлиста</label>'
+    +'<input id="rsf-new" placeholder="Например: Jazz" maxlength="80"></div>'
+    +'<div class="rsf-row"><button type="button" id="rsf-ok">Добавить</button><button type="button" class="ghost" id="rsf-cancel">Отмена</button></div></div>';
+  document.body.appendChild(rsfModal);
+  rsfModal.addEventListener('click',function(e){if(e.target===rsfModal)rsfClose();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape'&&rsfModal.style.display!=='none')rsfClose();});
+  rsfEl('rsf-cancel').onclick=rsfClose;rsfEl('rsf-pl').onchange=rsfSync;rsfEl('rsf-ok').onclick=rsfSubmit;
+  rsfEl('rsf-new').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();rsfSubmit();}});
+}
+function rsfLs(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v);}catch(e){return '';}}
+function rsfOpen(st){
+  if(!rsfModal)rsfBuild();
+  rsfCur=st;rsfEl('rsf-name').textContent=st.name;
+  var sel=rsfEl('rsf-pl');sel.innerHTML='<option value="">Загружаю список\u2026</option>';rsfModal.style.display='flex';
+  fetch('/api/vtuner/playlists',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    var pls=(j&&j.playlists)||[],last=rsfLs('vt-last-pl'),h='';
+    pls.forEach(function(p){h+='<option value="'+p.id.replace(/"/g,'&quot;')+'">'+p.title.replace(/&/g,'&amp;').replace(/</g,'&lt;')+' ('+p.count+')</option>';});
+    h+='<option value="__new__">\u2795 Создать новый плейлист\u2026</option>';
+    sel.innerHTML=h;
+    var has=pls.some(function(p){return p.id===last;});
+    sel.value=has?last:(pls.length?pls[0].id:'__new__');rsfSync();
+  }).catch(function(){sel.innerHTML='<option value="__new__">\u2795 Создать новый плейлист\u2026</option>';rsfSync();});
+}
+function rsfSubmit(){
+  if(!rsfCur)return;
+  var v=rsfEl('rsf-pl').value,nt=rsfEl('rsf-new').value.trim(),
+      body='id='+enc(rsfCur.id)+'&k='+enc(rsfCur.k)+'&name='+enc(rsfCur.name);
+  if(v==='__new__'){if(!nt){rsfEl('rsf-new').focus();return;}body+='&new_title='+enc(nt);}
+  else if(v){body+='&pid='+enc(v);}
+  else return;
+  var btn=rsfEl('rsf-ok');btn.disabled=true;toast('Добавляю\u2026',{spin:true});
+  fetch('/api/vtuner/fav',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
+    .then(function(r){return r.json();}).then(function(d){
+      if(d&&d.ok){if(d.pid)rsfLs('vt-last-pl',d.pid);toast('\u2B50 '+(d.message||'Добавлено'),{ms:4000});rsfClose();}
+      else toast((d&&d.error)||'Не удалось добавить',{err:true,ms:7000});
+    }).catch(function(){toast('Нет связи с сервером',{err:true,ms:7000});}).then(function(){btn.disabled=false;});
+}
+function rsMsg(wrap,t){var d=document.createElement('div');d.className='rs-h';d.style.cursor='default';d.textContent=t;wrap.appendChild(d);}
+function rsVt(by,path){
+  return fetch('/api/radio/vt?by='+enc(by)+(path?'&path='+enc(path):''),{cache:'no-store'}).then(function(r){return r.json();});
+}
+/* один уровень дерева vTuner: папки (группы/категории/«Страницы») и станции со ▶ и ⭐ */
+function rsVtLevel(wrap,by,path,depth){
+  wrap.innerHTML='';rsMsg(wrap,'Загрузка\u2026');
+  rsVt(by,path).then(function(j){
+    wrap.innerHTML='';
+    if(!j||!j.ok){rsMsg(wrap,(j&&j.error)||'Не удалось загрузить');return;}
+    if(!j.folders.length&&!j.stations.length){rsMsg(wrap,'Пусто');return;}
+    j.folders.forEach(function(f){
+      rsGroup(wrap,f.title,null,false,function(w){rsVtLevel(w,by,f.path,depth+1);},(16+14*depth)+'px');
+    });
+    j.stations.forEach(function(st){
+      rsRow(wrap,st.bitrate?st.name+' \u00b7 '+st.bitrate+'k':st.name,false,function(row){playVt(st,row);},function(){rsfOpen(st);});
+    });
+  }).catch(function(){wrap.innerHTML='';rsMsg(wrap,'нет связи с сервером');});
+}
 function loadRStn(){
   fetch('/api/radio/stations?host='+enc(S.host||''),{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
     var box=$('rslist');box.innerHTML='';
     if(!j||!j.ok){$('rshead').textContent=(j&&j.reason)||'Список станций недоступен';return;}
     $('rshead').textContent='Каталог \u00ab\u0420\u0430\u0434\u0438\u043e\u00bb \u00b7 плейлистов: '+j.playlists.length;
-    j.playlists.forEach(function(pl){
-      var isCur=(pl.id===j.cur_pid);
-      var h=document.createElement('div');h.className='rs-h';
-      var wrap=document.createElement('div');wrap.style.display=(isCur||j.playlists.length===1)?'':'none';
-      h.textContent=(wrap.style.display===''?'\u25be ':'\u25b8 ')+pl.title+' ('+pl.stations.length+')';
-      h.onclick=function(){var o=wrap.style.display==='none';wrap.style.display=o?'':'none';h.textContent=(o?'\u25be ':'\u25b8 ')+pl.title+' ('+pl.stations.length+')';};
-      box.appendChild(h);
-      pl.stations.forEach(function(st){
-        var cur=isCur&&st.i===j.cur_idx;
-        var row=document.createElement('div');row.className='qi'+(cur?' cur':' pl');
-        var nx=document.createElement('div');nx.className='qx';nx.textContent=cur?'\u25b6':'';row.appendChild(nx);
-        var tx=document.createElement('div');tx.className='qt';
-        var n=document.createElement('div');n.className='qn';n.textContent=st.name;tx.appendChild(n);row.appendChild(tx);
-        if(!cur)row.onclick=function(){playStation(pl.id,st.i,st.name,row);};
-        wrap.appendChild(row);
+    function plGroup(pl,open){
+      rsGroup(box,pl.title,pl.stations.length,open,function(wrap){
+        pl.stations.forEach(function(st){
+          var cur=(pl.id===j.cur_pid)&&st.i===j.cur_idx;
+          rsRow(wrap,st.name,cur,function(row){playStation(pl.id,st.i,st.name,row);});
+        });
       });
-      box.appendChild(wrap);
+    }
+    /* vTuner: недавние первыми, затем каталог */
+    rsSection(box,'\uD83D\uDCFB vTuner');
+    if(j.vt_recent)plGroup(j.vt_recent,j.vt_recent.id===j.cur_pid);
+    [['Format','Жанры'],['Location','Страны'],['Language','Языки']].forEach(function(b){
+      rsGroup(box,b[1],null,false,function(wrap){rsVtLevel(wrap,b[0],'',1);});
     });
+    /* Избранное: M3U-плейлисты */
+    rsSection(box,'\u2B50 Избранное');
+    j.playlists.forEach(function(pl){plGroup(pl,pl.id===j.cur_pid||j.playlists.length===1);});
   }).catch(function(){});
+}
+function playVt(st,row){
+  if(row.classList.contains('busy'))return;
+  row.classList.add('busy');var hd=$('rshead'),old=hd.textContent;hd.textContent='\u25b6 '+st.name+' \u2026';
+  fetch('/api/vtuner/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:'id='+enc(st.id)+'&k='+enc(st.k)+'&name='+enc(st.name)}).then(function(r){return r.json();}).then(function(j){
+    row.classList.remove('busy');
+    if(j&&j.ok){hd.textContent=old;setTimeout(pollSrv,1500);}
+    else{hd.textContent='\u26a0 '+((j&&j.error)||'не удалось запустить');setTimeout(function(){hd.textContent=old;},6000);}
+  }).catch(function(){row.classList.remove('busy');hd.textContent='\u26a0 нет связи с сервером';});
 }
 function playStation(pid,idx,name,row){
   if(row.classList.contains('busy'))return;

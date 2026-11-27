@@ -4,6 +4,10 @@ ROOT = "0"
 RADIO = "radio"
 # Папка «Ваше популярное радио». id с «__» не может совпасть с плейлистом (_safe_id их срезает)
 RADIO_POPULAR = "radio:__popular__"
+# Каталог vTuner (жанры/страны/языки). «__» — не пересечётся с id плейлистов
+RADIO_VT = "radio:__vt__"
+# Папка «Избранное» (M3U-плейлисты). Не путать с «⭐ Избранное» у akniga/других сервисов
+RADIO_FAV = "radio:__fav__"
 FILES = "files"
 LOCALPL = "localpl"
 NET = "net"

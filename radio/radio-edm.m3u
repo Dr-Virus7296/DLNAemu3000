@@ -3,11 +3,11 @@
 https://radiorecord.hostingradio.ru/rr_main96.aacp
 #EXTINF:-1,DFM
 https://dfm.hostingradio.ru/dfm96.aacp
-#EXTINF:-1,pervoe setevoe
+#EXTINF:-1,Первое сетевое
 https://streamer.radiovseti.ru:8000/320
-#EXTINF:-1,chocolad
+#EXTINF:-1,Шоколад
 http://choco.hostingradio.ru:10010/fm
-#EXTINF:-1,Volny Baikala
+#EXTINF:-1,Волны байкала
 http://31.134.47.205:8000/;
 #EXTINF:-1,MegaNight RADIO
 https://listen8.myradio24.com/meganight
@@ -15,13 +15,13 @@ https://listen8.myradio24.com/meganight
 https://air.unmixed.ru/ags96
 #EXTINF:-1,KISS FM - UA
 http://13.143.187.96:8000/KissFM_HD
-#EXTINF:-1,Marusya FM
+#EXTINF:-1,Маруся FM
 https://listen3.myradio24.com/55490
-#EXTINF:-1,Volna fm - Rezh
+#EXTINF:-1,Волна fm - Реж
 http://194.67.87.50:8000/reg
-#EXTINF:-1,Volna fm - Talica
+#EXTINF:-1,Волна fm - Талица
 http://194.67.87.50:8000/tal
-#EXTINF:-1,Volna fm - Tavda
+#EXTINF:-1,Волна fm - Тавда
 http://194.67.87.50:8000/tav
 #EXTINF:-1,Record Pirate Station
 https://radiorecord.hostingradio.ru/ps96.aacp
@@ -47,7 +47,7 @@ https://radiorecord.hostingradio.ru/edmhits96.aacp
 https://radiorecord.hostingradio.ru/classix96.aacp
 #EXTINF:-1,Record Club Show
 https://radiorecord.hostingradio.ru/clubshow96.aacp
-#EXTINF:-1,Record Kolbasny ceh
+#EXTINF:-1,Record Колбасный цех
 https://radiorecord.hostingradio.ru/pump96.aacp
 #EXTINF:-1,Record Party
 https://radiorecord.hostingradio.ru/party96.aacp
@@ -55,9 +55,9 @@ https://radiorecord.hostingradio.ru/party96.aacp
 https://radiorecord.hostingradio.ru/rave96.aacp
 #EXTINF:-1,Record Trap
 https://radiorecord.hostingradio.ru/trap96.aacp
-#EXTINF:-1,Record NA HAYPE
+#EXTINF:-1,Record На хайпе
 https://radiorecord.hostingradio.ru/hype96.aacp
-#EXTINF:-1,Record NA SHASHLIKI
+#EXTINF:-1,Record На шашлыки
 https://radiorecord.hostingradio.ru/nashashlyki96.aacp
 #EXTINF:-1,Record Ultra Music Festival
 https://radiorecord.hostingradio.ru/ultra96.aacp
@@ -181,7 +181,7 @@ https://dfm-dfmdeep.hostingradio.ru/dfmdeep96.aacp
 https://dfm-dancehall.hostingradio.ru/dancehall96.aacp
 #EXTINF:-1,DFM trap
 https://dfm-dfmtrap.hostingradio.ru/dfmtrap96.aacp
-#EXTINF:-1,DFM grustny dance
+#EXTINF:-1,DFM Грустный dance
 https://dfm-saddance.hostingradio.ru/saddance96.aacp
 #EXTINF:-1,DFM insomnia
 https://dfm-insomnia.hostingradio.ru/insomnia96.aacp

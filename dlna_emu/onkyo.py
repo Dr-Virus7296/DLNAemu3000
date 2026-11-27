@@ -909,7 +909,9 @@ class ModeStore:
 
 
 _MODES = ModeStore()
-_LM_GROUPS = {"movie": "MOVIE", "music": "MUSIC", "game": "GAME", "thx": "THX"}   # LMD-кнопки приложения Onkyo Controller
+# LMD-кнопки приложения Onkyo Controller (по его описанию устройства: «LMD THX» → code="04", остальные — слова).
+# Для THX приложение шлёт код 04 (LMD04), а не слово THX.
+_LM_GROUPS = {"movie": "MOVIE", "music": "MUSIC", "game": "GAME", "thx": "04"}
 
 
 class OnkyoManager:

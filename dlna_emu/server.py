@@ -541,6 +541,11 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self._stream_radio(unquote(m.group(1)), int(m.group(2)))
             return
 
+        m = re.match(r"^/stream/vt/(\d{1,9})/([0-9a-fA-F]{16,128})$", path)
+        if m:
+            self._stream_vtuner(m.group(1), m.group(2))
+            return
+
         m = re.match(r"^/stream/deezer/(?:a(\d+)/)?(\d+)$", path)
         if m:
             with self._account("deezer", m.group(1)):
@@ -878,7 +883,43 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     rh.touch(st.url, st.name)
         except Exception:
             pass
-        if getattr(radio, "proxy", True) and self._proxy_radio(st):
+        if self._proxy_radio(st):
+            return
+        self.send_response(302)
+        self.send_header("Location", st.url)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _stream_vtuner(self, sid: str, k: str):
+        """Станция из каталога vTuner (папка Radio → vTuner): ссылку на поток берём у vTuner в момент
+        нажатия Play и отдаём ресиверу через эмулятор."""
+        from urllib.parse import parse_qs
+        from . import vtuner_client
+        from .radio_m3u import RadioStation, VTUNER_PID
+        name = ((parse_qs(urlparse(self.path).query).get("n") or [""])[0]).strip() or f"vTuner {sid}"
+        if self.command == "HEAD":
+            # ресивер часто шлёт HEAD перед GET — на vTuner из-за него не ходим
+            self._proxy_radio(RadioStation(name=name, url="", playlist=VTUNER_PID))
+            return
+        try:
+            stream = vtuner_client.shared().resolve(sid, k)
+        except Exception as e:                                      # noqa: BLE001
+            log.warning("vtuner %s: не удалось получить ссылку на поток: %s", sid, e)
+            self._send(502, b"vtuner: stream not found", "text/plain")
+            return
+        log.info("vtuner %s «%s» → %s", sid, name, stream.url)
+        st = RadioStation(name=name, url=stream.url, playlist=VTUNER_PID, logo=stream.logo or "")
+        try:
+            client_ip = self.client_address[0] if self.client_address else ""
+            update_active_client(client_ip, "radio", st.name, "", station_url=st.url)
+            from . import stats as _stats
+            rh = _stats.get_radio_history()
+            if rh is not None:
+                rh.touch(st.url, st.name)
+        except Exception:                                           # noqa: BLE001
+            pass
+        if self._proxy_radio(st):
             return
         self.send_response(302)
         self.send_header("Location", st.url)
@@ -899,7 +940,8 @@ class DLNAHandler(BaseHTTPRequestHandler):
         client_meta = (self.headers.get("Icy-MetaData") or "").strip() == "1"
         radio_lib = self.server.radio  # type: ignore
         retries = int(getattr(radio_lib, "proxy_retries", 5) or 0)
-        res = radio_proxy.open_station(st.url, client_meta=client_meta, key=st.url, retries=retries)
+        res = radio_proxy.open_station(st.url, client_meta=client_meta, key=st.url, retries=retries,
+                                       alive=lambda: not radio_proxy.client_gone(self.connection))
         if not res:
             log.info("radio proxy: %s недоступна для проксирования → редирект", st.name)
             return False
@@ -2693,8 +2735,6 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     radio = RadioLibrary(
         radio_cfg.get("folder") or "",
         reload_on_browse=bool(radio_cfg.get("reload_on_browse", True)),
-        auto_mp3_suffix=bool(radio_cfg.get("auto_mp3_suffix", True)),
-        proxy=bool(radio_cfg.get("proxy", True)),
         proxy_retries=radio_cfg.get("proxy_retries", 5),
     )
     # «Ваше популярное радио»: статистика прослушивания лежит рядом с config.yaml
@@ -2712,6 +2752,12 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
         radio.popular_enabled = True if _pe is None else bool(_pe)
     except Exception as e:
         log.warning("radio popular: %s", e)
+    # «vTuner (недавние)»: станции, запущенные на ресивере из веб-интерфейса (рядом с config.yaml)
+    try:
+        radio.load_vtuner_recent(
+            os.path.join(os.path.dirname(os.path.abspath(config_path)) or ".", "vtuner_recent.json"))
+    except Exception as e:
+        log.warning("radio vtuner recent: %s", e)
     from .accounts import AccountPool
     _cfg_dir = os.path.dirname(os.path.abspath(config_path)) or "."
     _dz_unavail = deezer_cfg.get("unavailable_path") or os.path.join(_cfg_dir, "deezer_unavailable.txt")

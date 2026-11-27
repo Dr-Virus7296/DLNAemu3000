@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import select
 import socket
 import ssl
 import threading
@@ -46,6 +47,17 @@ LIVE_TITLE_KEEP = 120   # сек: сколько помнить название
 
 _PLAYLIST_CT = ("mpegurl", "x-scpls", "pls+xml")
 _HLS_CT = ("vnd.apple.mpegurl", "application/x-mpegurl")
+
+
+def client_gone(sock) -> bool:
+    """True, если ресивер (клиент эмулятора) уже закрыл соединение — без отправки данных."""
+    try:
+        r, _, _ = select.select([sock], [], [], 0)
+        if not r:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
 
 
 def _decode(b: bytes) -> str:
@@ -353,7 +365,7 @@ def _open_any(url: str):
 
 
 def open_station(url: str, client_meta: bool = False, key: Optional[str] = None,
-                 retries: int = 0):
+                 retries: int = 0, alive: Optional[Callable[[], bool]] = None):
     """Открыть поток станции. None — проксировать не получилось/нельзя.
 
     Возвращает (поток, content-type, close). Метаданные ICY всегда разбираются
@@ -364,6 +376,10 @@ def open_station(url: str, client_meta: bool = False, key: Optional[str] = None,
     retries — сколько раз переподключаться к станции при таймауте/обрыве (и при
     открытии, и посреди воспроизведения; ресивер обрыва не замечает). Все попытки
     провалены → поток завершается, ресивер сам переходит к следующему.
+
+    alive() — «ресивер ещё слушает?»: если он ушёл на другую станцию, переподключения к источнику
+    прекращаются (иначе «призрачное» подключение держит слот слушателя с вашего IP, и станция,
+    у которой лимит «1 слушатель с IP», не отдаёт поток новому подключению).
     """
     key = key or url
     retries = max(0, int(retries or 0))
@@ -374,6 +390,8 @@ def open_station(url: str, client_meta: bool = False, key: Optional[str] = None,
         res, net_err = _open_any(url)
         if res or not net_err:      # HLS / HTTP-ошибка — повтор не поможет
             break
+        if alive is not None and not alive():
+            break
         if attempt < retries and time.time() < deadline:
             log.info("radio proxy %s: не открылась, повтор %d/%d", url, attempt + 1, retries)
             time.sleep(min(RETRY_DELAY * (attempt + 1), 3.0))
@@ -382,10 +400,11 @@ def open_station(url: str, client_meta: bool = False, key: Optional[str] = None,
     if not res:
         _live_flag(key, failed=True)
         return None
-    return _wrap(res, client_meta, key, url, retries)
+    return _wrap(res, client_meta, key, url, retries, alive)
 
 
-def _wrap(res, client_meta: bool, key: str, url: str = "", retries: int = 0):
+def _wrap(res, client_meta: bool, key: str, url: str = "", retries: int = 0,
+          alive: Optional[Callable[[], bool]] = None):
     it, ct, close, metaint = res
     if not metaint:
         log.info("radio proxy %s: станция не отдала icy-metaint — названия трека не будет", key)
@@ -454,6 +473,9 @@ def _wrap(res, client_meta: bool, key: str, url: str = "", retries: int = 0):
             if retries <= 0:
                 log.info("radio proxy %s: %s", key, err)
                 return
+            if alive is not None and not alive():
+                log.info("radio proxy %s: %s — ресивер уже ушёл, не переподключаюсь", key, err)
+                return
             # ---- переподключение
             res2 = None
             while True:
@@ -467,8 +489,17 @@ def _wrap(res, client_meta: bool, key: str, url: str = "", retries: int = 0):
                 time.sleep(min(RETRY_DELAY * attempts, 3.0))
                 if state["closed"]:
                     return
+                if alive is not None and not alive():
+                    log.info("radio proxy %s: ресивер уже ушёл — переподключение отменено", key)
+                    return
                 res2, _ = _open_any(url)
                 if res2:
+                    if alive is not None and not alive():       # ушёл, пока подключались
+                        try:
+                            res2[2]()
+                        except Exception:
+                            pass
+                        return
                     break
             cur_it, _ct2, state["close"], metaint2 = res2
             old = parser
@@ -506,6 +537,7 @@ def _open_one(url: str, depth: int):
         it, ct, close, metaint = raw
         return it, _audio_ct(ct), close, metaint
     if r.status_code >= 400:
+        log.info("radio proxy %s: станция ответила HTTP %d", url, r.status_code)
         r.close()
         return None
     ct = (r.headers.get("Content-Type") or "").lower()
@@ -514,13 +546,18 @@ def _open_one(url: str, depth: int):
         text = r.raw.read(65536, decode_content=True).decode("utf-8", "replace")
         r.close()
         if "#EXT-X-" in text:
+            log.info("radio proxy %s: HLS (m3u8) — отдаю редиректом", url)
             return None
         nxt = _first_playlist_url(text, r.url)
+        if not nxt:
+            log.info("radio proxy %s: в плейлисте нет ссылки на поток", url)
         return _open_one(nxt, depth + 1) if nxt else None
     if any(x in ct for x in _PLAYLIST_CT) or urlparse(r.url).path.lower().endswith((".pls", ".m3u")):
         text = r.raw.read(65536, decode_content=True).decode("utf-8", "replace")
         r.close()
         nxt = _first_playlist_url(text, r.url)
+        if not nxt:
+            log.info("radio proxy %s: в плейлисте нет ссылки на поток", url)
         return _open_one(nxt, depth + 1) if nxt else None
 
     def gen() -> Iterator[bytes]:

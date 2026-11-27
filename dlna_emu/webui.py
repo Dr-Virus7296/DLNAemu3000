@@ -1911,12 +1911,34 @@ def _enrich_now_cover(d: dict) -> dict:
             return d
         host = d.get("host") or ""
         rt = _norm_title(d.get("title") or "")
-        if not host or len(rt) < 3:
+        if not host:
             return d
         ra = _norm_title(d.get("artist") or "")
         from .server import get_active_clients, _cover_for
         cl = next((c for c in get_active_clients() if c.get("ip") == host), None)
         if cl is None:
+            return d
+        # Радио: у станции ОДИН URL обложки (/cover/radio/<плейлист>/<станция>), а картинку под ним сервер подбирает
+        # по текущему ICY-названию. Страница при том же URL ничего не перезапрашивает — обложка «застревала» на первом
+        # треке. Добавляем в URL версию по ICY-названию из проксируемого потока: сменился трек — сменился URL (один раз).
+        if (cl.get("service") or "") == "radio" and cl.get("cover"):
+            try:
+                _cvs = getattr(_STATE.get("tree"), "covers_svc", None)
+                if _cvs is not None and getattr(_cvs, "radio_nowplaying", False):
+                    from . import radio_proxy
+                    _p, _i, _stn = _radio_cur_station(host)
+                    live = (radio_proxy.live_title(_stn.url) or "") if _stn is not None else ""
+                    if live:
+                        import hashlib
+                        ver = hashlib.md5(live.encode("utf-8", "replace")).hexdigest()[:8]
+                        base = _dlna_cover_url(cl["cover"])
+                        d["cover"] = base + ("&" if "?" in base else "?") + "v=" + ver
+                        d["cover_src"] = "server"
+                        d["cover_why"] = "сервер: радио, обложка по ICY-названию"
+                        return d
+            except Exception:
+                log.debug("radio cover version", exc_info=True)
+        if len(rt) < 3:
             return d
         ct = _norm_title(cl.get("title") or "")
         if cl.get("cover") and len(ct) >= 3 and (rt in ct or ct in rt):
@@ -2261,8 +2283,8 @@ def _stats_body(year: int = 0, flash_extra: str = "", month: str = "") -> str:
         f'<div class="card"><h2>Радио</h2><p style="margin-top:0">Всего слушал радио: <b>{esc(_fmt_total(d["radio"]))}</b>'
         f' · станций: <b>{len(d["stations"])}</b></p>'
         + ("<table class='st-table'><tr><th>Станция</th><th>Время</th><th>Включений</th><th>Последний раз</th><th></th></tr>"
-           + "".join(srow) + "</table>" if srow else '<p class="muted">Время радио считается, пока эмулятор проксирует поток '
-           '(Настройки → Радио → проксирование). Пока записей нет.</p>')
+           + "".join(srow) + "</table>" if srow else '<p class="muted">Время радио считается, пока эмулятор держит поток станции. '
+           'Пока записей нет.</p>')
         + pop_html + "</div>"
     )
 
@@ -2413,7 +2435,31 @@ def _radio_stations_data(host: str) -> dict:
     for pl in radio.list_playlists():
         pls.append({"id": pl.id, "title": pl.title,
                     "stations": [{"i": i, "name": st.name} for i, st in enumerate(pl.stations)]})
-    return {"ok": True, "cur_pid": pid or "", "cur_idx": idx, "playlists": pls}
+    rec = radio.vtuner_playlist()
+    recent = ({"id": rec.id, "title": "Недавние",
+               "stations": [{"i": i, "name": st.name} for i, st in enumerate(rec.stations)]}
+              if rec is not None else None)
+    return {"ok": True, "cur_pid": pid or "", "cur_idx": idx, "playlists": pls, "vt_recent": recent}
+
+
+def _radio_vt_data(by: str, path: str) -> dict:
+    """Каталог vTuner для вкладки «Радиостанции»: тот же обход, что и в папке vTuner на ресивере
+    (группы → категории → «Страницы» по vtuner_client.CHUNK станций; у языков ещё «Все / По странам / По жанрам»).
+    path — токены через точку (g0.c3.p1); пусто — верхний уровень раздела."""
+    from . import vtuner_client as vtc
+    if by not in dict(vtc.BROWSE_TYPES):
+        return {"ok": False, "error": "неизвестный раздел"}
+    toks = [t for t in (path or "").split(".") if t]
+    if any(not re.fullmatch(r"[gcp]\d{1,4}", t) for t in toks):
+        return {"ok": False, "error": "неверный путь"}
+    try:
+        folders, sts = vtc.browse(vtc.shared(), by, toks)
+    except Exception as ex:   # noqa: BLE001
+        log.warning("radio vt data: %s", ex)
+        return {"ok": False, "error": f"vTuner недоступен: {ex}"}
+    return {"ok": True,
+            "folders": [{"path": ".".join(f["tok"]), "title": f["title"]} for f in folders],
+            "stations": [{"id": s.id, "k": s.k, "name": _vt_clean_name(s.name), "bitrate": s.bitrate} for s in sts]}
 
 
 def _radio_play_station(pid: str, idx: int) -> dict:
@@ -2550,7 +2596,7 @@ _RADIOHIST_JS = r"""
     var box=$('rh-list');if(!box)return;
     var st=data.stations||[];
     if(!st.length){box.innerHTML='<div class="card"><p class="muted">Пока пусто. Названия треков появятся, когда вы включите радиостанцию, '+
-      'которая передаёт их в потоке (ICY), при включённом проксировании радио.</p></div>';return;}
+      'которая передаёт их в потоке (ICY).</p></div>';return;}
     var h='';
     st.forEach(function(s){
       h+='<div class="card"><h2>'+esc(s.name)+' <span class="muted" style="text-transform:none;letter-spacing:0;font-family:inherit">· слушали '+ago(nowS()-s.last)+'</span></h2>'+
@@ -3993,6 +4039,368 @@ def _usb_body(flash: str = "", edit_pid: str = "", new: bool = False) -> str:
 """
 
 
+# ============================== vTuner: вкладки «Радио», поиск, избранное ==============================
+
+def _vtuner():
+    """Клиент vTuner (создаётся при первом обращении)."""
+    from .vtuner_client import shared
+    return shared()
+
+
+def _radio_tabs(active: str) -> str:
+    """Переключатель вкладок страницы «Радио»: Настройки (M3U-плейлисты и параметры) / vTuner."""
+    def tab(key: str, label: str, href: str) -> str:
+        return f'<a class="btn small {"" if key == active else "ghost"}" href="{href}">{label}</a>'
+    return ('<div class="vt-tabs">' + tab("fav", "🔧 Настройки", "/radio")
+            + tab("vtuner", "📻 vTuner", "/radio?tab=vtuner") + "</div>")
+
+
+_VT_ASSETS = r"""
+<style>
+.vt-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
+.vt-chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.vt-chips a{white-space:nowrap}
+.vt-chips a small{color:var(--muted);font-weight:400;margin-left:4px}
+.vt-row-acts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.vt-row-acts button{white-space:nowrap}
+.vt-meta{color:var(--muted);font-size:13px}
+.vt-modal{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+.vt-box{background:var(--card);border:1px solid var(--line2);border-radius:14px;box-shadow:var(--shadow);
+  padding:20px 22px;width:min(440px,100%);max-height:90vh;overflow:auto}
+.vt-box h3{margin:0 0 4px;font-size:17px}
+.vt-box .vt-name{color:var(--muted);font-size:13.5px;margin-bottom:12px;overflow-wrap:anywhere}
+.vt-box label{display:block;margin:10px 0 4px}
+</style>
+<script>
+(function(){
+  if(window.__vtInit)return; window.__vtInit=1;
+  var enc=encodeURIComponent;
+  function toast(msg,sub,err){
+    if(window.rxToast){window.rxToast('vt',msg,sub||'',err?'err':'',err?9000:5000);}
+    else{alert(msg+(sub?'\n'+sub:''));}
+  }
+  function post(url,obj){
+    var a=[];for(var k in obj){if(obj[k]!==undefined&&obj[k]!==null)a.push(enc(k)+'='+enc(obj[k]));}
+    return fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},body:a.join('&')})
+      .then(function(r){return r.json();});
+  }
+  function lsGet(k){try{return localStorage.getItem(k)||'';}catch(e){return '';}}
+  function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+
+  var modal=null,cur=null;
+  function el(id){return document.getElementById(id);}
+  function build(){
+    modal=document.createElement('div');modal.className='vt-modal';modal.style.display='none';
+    modal.innerHTML='<div class="vt-box" role="dialog" aria-modal="true">'
+      +'<h3>⭐ В избранное</h3><div class="vt-name" id="vt-name"></div>'
+      +'<label for="vt-pl">В какой плейлист добавить</label><select id="vt-pl"></select>'
+      +'<div id="vt-new-wrap" style="display:none"><label for="vt-new">Название нового плейлиста</label>'
+      +'<input id="vt-new" placeholder="Например: Jazz" maxlength="80"></div>'
+      +'<div class="row" style="margin-top:16px"><button type="button" id="vt-ok">Добавить</button>'
+      +'<button type="button" class="ghost" id="vt-cancel">Отмена</button></div></div>';
+    document.body.appendChild(modal);
+    modal.addEventListener('click',function(e){if(e.target===modal)close();});
+    document.addEventListener('keydown',function(e){if(e.key==='Escape'&&modal.style.display!=='none')close();});
+    el('vt-cancel').onclick=close;
+    el('vt-pl').onchange=syncNew;
+    el('vt-ok').onclick=submit;
+    el('vt-new').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();submit();}});
+  }
+  function close(){if(modal)modal.style.display='none';cur=null;}
+  function syncNew(){
+    var isNew=el('vt-pl').value==='__new__';
+    el('vt-new-wrap').style.display=isNew?'block':'none';
+    if(isNew)el('vt-new').focus();
+  }
+  function openFav(d){
+    if(!modal)build();
+    cur=d;
+    el('vt-name').textContent=d.name;
+    var sel=el('vt-pl');
+    sel.innerHTML='<option value="">Загружаю список…</option>';
+    modal.style.display='flex';
+    fetch('/api/vtuner/playlists',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+      var pls=(j&&j.playlists)||[],last=lsGet('vt-last-pl'),h='';
+      pls.forEach(function(p){
+        h+='<option value="'+p.id.replace(/"/g,'&quot;')+'">'+p.title.replace(/&/g,'&amp;').replace(/</g,'&lt;')
+          +' ('+p.count+')</option>';
+      });
+      h+='<option value="__new__">➕ Создать новый плейлист…</option>';
+      sel.innerHTML=h;
+      var has=pls.some(function(p){return p.id===last;});
+      sel.value=has?last:(pls.length?pls[0].id:'__new__');
+      syncNew();
+    }).catch(function(){
+      sel.innerHTML='<option value="__new__">➕ Создать новый плейлист…</option>';syncNew();
+    });
+  }
+  function submit(){
+    if(!cur)return;
+    var v=el('vt-pl').value,body={id:cur.id,k:cur.k,name:cur.name},nt=el('vt-new').value.trim();
+    if(v==='__new__'){if(!nt){el('vt-new').focus();return;}body.new_title=nt;}
+    else if(v){body.pid=v;}
+    else return;
+    var btn=el('vt-ok');btn.disabled=true;
+    toast('Добавляю…',cur.name,false);
+    post('/api/vtuner/fav',body).then(function(d){
+      if(d&&d.ok){if(body.pid)lsSet('vt-last-pl',body.pid);else if(d.pid)lsSet('vt-last-pl',d.pid);
+        toast('⭐ '+(d.message||'Добавлено'),'',false);close();}
+      else toast('Не удалось добавить',(d&&d.error)||'',true);
+    }).catch(function(x){toast('Нет связи с сервером',String(x),true);})
+      .then(function(){btn.disabled=false;});
+  }
+  function data(b){return {id:b.getAttribute('data-id'),k:b.getAttribute('data-k'),name:b.getAttribute('data-name')||''};}
+
+  document.addEventListener('click',function(e){
+    var f=e.target.closest&&e.target.closest('.vt-fav');
+    if(f){e.preventDefault();openFav(data(f));return;}
+    var p=e.target.closest&&e.target.closest('.vt-play');
+    if(p&&!p.disabled){
+      e.preventDefault();
+      var d=data(p);p.disabled=true;
+      toast('▶ Запускаю на ресивере…',d.name,false);
+      post('/api/vtuner/play',d).then(function(r){
+        if(r&&r.ok)toast('▶ '+(r.title||d.name),r.note||'',false);
+        else toast('Не удалось запустить',(r&&r.error)||'',true);
+      }).catch(function(x){toast('Нет связи с сервером',String(x),true);})
+        .then(function(){p.disabled=false;});
+    }
+  });
+  // фильтр категорий на вкладке vTuner
+  var flt=document.getElementById('vt-filter');
+  if(flt)flt.addEventListener('input',function(){
+    var q=flt.value.trim().toLowerCase();
+    document.querySelectorAll('#vt-cats a').forEach(function(a){
+      a.style.display=(!q||a.textContent.toLowerCase().indexOf(q)>=0)?'':'none';
+    });
+  });
+})();
+</script>
+"""
+
+
+def _vt_actions(st) -> str:
+    """Кнопки станции vTuner: ▶ Играть (только при включённом управлении ресивером) и ⭐ В избранное."""
+    e = lambda x: html.escape(str(x), quote=True)
+    d = f'data-id="{e(st.id)}" data-k="{e(st.k)}" data-name="{e(st.name)}"'
+    play = ""
+    if _eiscp_enabled():
+        play = (f'<button type="button" class="small acc rx-only vt-play" {d} '
+                f'title="Воспроизвести на ресивере">▶ Играть</button>')
+    fav = f'<button type="button" class="small ghost vt-fav" {d} title="Добавить в плейлист избранного">⭐ В избранное</button>'
+    return play + fav
+
+
+def _vt_fmt(st) -> str:
+    return f"{st.codec} {st.bitrate}K" if st.codec else ""
+
+
+def _vtuner_body(by: str = "Format", cat: str = "", page: int = 1, sort: str = "") -> str:
+    """Вкладка «vTuner» страницы «Радио»: жанры/страны/языки → список станций."""
+    from . import vtuner_client as vtc
+    from urllib.parse import parse_qsl as _pq
+    e = html.escape
+    by = by if by in dict(vtc.BROWSE_TYPES) else "Format"
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    modes = "".join(
+        f'<a class="btn small {"" if b == by else "ghost"}" href="/radio?tab=vtuner&amp;by={b}">{e(t)}</a>'
+        for b, t in vtc.BROWSE_TYPES)
+    head = (
+        '<div class="card"><h2>📻 vTuner</h2>'
+        '<p class="muted" style="margin:0 0 10px">Каталог интернет-радио vTuner. '
+        '«⭐ В избранное» добавляет станцию в один из ваших плейлистов (или в новый)'
+        + ('; «▶ Играть» запускает станцию на ресивере' if _eiscp_enabled() else '')
+        + '. Поиск по названию — на странице <a href="/search?site=vtuner" style="color:var(--acc)">Поиск → vTuner</a>.</p>'
+        f'<div class="vt-tabs" style="margin:0">{modes}</div></div>')
+
+    def err_card(ex: Exception) -> str:
+        log.warning("vtuner: %s", ex)
+        return ('<div class="card"><p class="muted">Не удалось загрузить данные vTuner: '
+                f'{e(str(ex))}. Сайт бывает медленным — попробуйте ещё раз.</p></div>')
+
+    vt = _vtuner()
+    if not cat:
+        try:
+            cats = vt.categories(by)
+        except Exception as ex:                                  # noqa: BLE001
+            return _radio_tabs("vtuner") + head + err_card(ex)
+        if not cats:
+            return _radio_tabs("vtuner") + head + '<div class="card"><p class="muted">Список категорий пуст.</p></div>'
+        chips = "".join(
+            f'<a class="btn small ghost" href="/radio?tab=vtuner&amp;by={by}&amp;cat={quote(c.query, safe="")}">'
+            f'{e(c.title)}<small>{c.count}</small></a>' for c in cats)
+        label = dict(vtc.BROWSE_TYPES).get(by, "")
+        body = (f'<div class="card"><h2>{e(label)}</h2>'
+                '<input id="vt-filter" placeholder="Фильтр по названию…" style="max-width:320px">'
+                f'<div class="vt-chips" id="vt-cats">{chips}</div></div>')
+        return _radio_tabs("vtuner") + head + body + _VT_ASSETS
+
+    title = dict(_pq(cat)).get("sCategory", "") or "Станции"
+    try:
+        res = vt.stations(cat, page, sort)
+    except Exception as ex:                                      # noqa: BLE001
+        return _radio_tabs("vtuner") + head + err_card(ex)
+
+    def href(p: int, s: str = sort) -> str:
+        return (f'/radio?tab=vtuner&amp;by={by}&amp;cat={quote(cat, safe="")}&amp;page={p}'
+                + (f'&amp;sort={e(s)}' if s else ""))
+
+    sorts = "".join(
+        f'<a class="btn small {"" if s == sort else "ghost"}" href="{href(1, s)}">{e(t)}</a>'
+        for s, t in vtc.SORTS)
+    rows = []
+    for st in res.stations:
+        rows.append(
+            f'<tr><td><strong>{e(st.name)}</strong></td>'
+            f'<td class="vt-meta">{e(st.location)}</td>'
+            f'<td class="vt-meta">{e(st.genre)}</td>'
+            f'<td class="vt-meta" style="white-space:nowrap">{e(_vt_fmt(st))}</td>'
+            f'<td><div class="vt-row-acts">{_vt_actions(st)}</div></td></tr>')
+    table = ('<div style="overflow-x:auto"><table><tr><th>Станция</th><th>Место</th><th>Жанр</th><th>Формат</th><th></th></tr>'
+             + "".join(rows) + '</table></div>') if rows else '<p class="muted">На этой странице станций нет.</p>'
+    pages = max(res.pages, page if res.stations else 1)
+    nav = []
+    if page > 1:
+        nav.append(f'<a class="btn ghost small" href="{href(page - 1)}">← Стр. {page - 1}</a>')
+    nav.append(f'<span class="muted">Страница {page} из {pages}</span>')
+    if page < pages:
+        nav.append(f'<a class="btn small" href="{href(page + 1)}">Стр. {page + 1} →</a>')
+    pager = '<div class="row" style="margin-top:14px;justify-content:space-between">' + "".join(nav) + '</div>'
+    body = (f'<div class="card"><h2>{e(title)}</h2>'
+            f'<p class="muted" style="margin:0 0 10px"><a href="/radio?tab=vtuner&amp;by={by}" style="color:var(--acc)">← все категории</a></p>'
+            f'<div class="vt-tabs">{sorts}</div>{table}{pager}</div>')
+    return _radio_tabs("vtuner") + head + body + _VT_ASSETS
+
+
+def _search_vtuner_body(site_select: str, q: str) -> str:
+    """Поиск по vTuner на странице «Поиск»: станции с кнопками ▶ Играть и ⭐ В избранное."""
+    e = html.escape
+    results_html = ""
+    if q.strip():
+        blocks = []
+        found: list = []
+        err = ""
+        try:
+            found = _vtuner().search(q)
+        except Exception as ex:                                  # noqa: BLE001
+            log.warning("webui vtuner search: %s", ex)
+            err = str(ex)
+        for st in found:
+            sub = " · ".join(x for x in (st.location, st.genre, _vt_fmt(st)) if x)
+            blocks.append(
+                '<div class="search-card"><div>'
+                f'<div class="name">📻 {e(st.name)}</div>'
+                f'<div class="desc">{e(sub)}</div></div>'
+                f'<div class="actions">{_vt_actions(st)}</div></div>')
+        if err:
+            blocks.append(f'<p class="muted">Не удалось выполнить поиск в vTuner: {e(err)}</p>')
+        elif not blocks:
+            blocks.append('<p class="muted">Ничего не найдено.</p>')
+        results_html = (
+            '<div style="margin-top:16px">'
+            + (f'<p class="muted">Найдено станций: {len(found)} · источник: vTuner</p>' if found else "")
+            + "".join(blocks) + "</div>")
+
+    radio = _STATE.get("radio")
+    recent = radio.vtuner_playlist() if radio is not None else None
+    rec_html = ""
+    if recent is not None and _eiscp_enabled():
+        rec_html = ('<p class="muted" style="margin:12px 0 4px">Недавно запускали на ресивере '
+                    '(Radio → vTuner → Недавние):</p><p style="margin:0">'
+                    + " · ".join(e(s.name) for s in recent.stations[:10]) + "</p>")
+    play_hint = (" «▶ Играть» запускает станцию на ресивере." if _eiscp_enabled() else "")
+    hint_text = ("Найдите станцию в каталоге vTuner. «⭐ В избранное» добавляет её в выбранный плейлист "
+                 f"(или в новый) — они лежат на вкладке <a href=\"/radio\" style=\"color:var(--acc)\">Радио → Настройки</a>.{play_hint}")
+    extra_cards = ('<div class="card"><h2>📻 vTuner</h2>'
+                   '<p class="muted" style="margin:0">Каталог интернет-радио. Можно также '
+                   '<a href="/radio?tab=vtuner" style="color:var(--acc)">листать жанры и страны</a> на вкладке «Радио».</p>'
+                   f'{rec_html}</div>')
+    return f"""
+<div class="card">
+  <h2>🔍 Поиск</h2>
+  <p class="muted" id="search-hint">{hint_text}</p>
+  <form method="GET" action="/search">
+    {site_select}
+    <label>Что искать</label>
+    <input name="q" value="{e(q)}" autofocus placeholder="например: radio paradise, jazz fm, record">
+    <div class="row">
+      <button type="submit">Искать</button>
+      <a class="btn ghost" href="/">Отмена</a>
+    </div>
+  </form>
+  <div id="search-results">{results_html}</div>
+</div>
+
+<div id="saved-wrap">{extra_cards}</div>
+{_search_settings_card()}
+<script>{_SEARCH_SITE_JS}</script>
+{_VT_ASSETS}
+"""
+
+
+def _vt_clean_name(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "")).strip()[:200]
+
+
+def _vt_playlists_data() -> dict:
+    radio = _STATE.get("radio")
+    if radio is None:
+        return {"ok": False, "playlists": [], "error": "радио не настроено"}
+    return {"ok": True, "playlists": [{"id": pl.id, "title": pl.title, "count": len(pl.stations)}
+                                      for pl in radio.list_playlists()]}
+
+
+def _vtuner_fav(form: dict) -> dict:
+    """⭐ В избранное: получаем ссылку на поток и добавляем в существующий M3U-плейлист или в новый."""
+    radio = _STATE.get("radio")
+    if radio is None:
+        return {"ok": False, "error": "радио не настроено"}
+    name = _vt_clean_name(form.get("name") or "")
+    if not name:
+        return {"ok": False, "error": "не указано название станции"}
+    try:
+        stream = _vtuner().resolve((form.get("id") or "").strip(), (form.get("k") or "").strip())
+    except Exception as ex:                                      # noqa: BLE001
+        log.warning("vtuner resolve: %s", ex)
+        return {"ok": False, "error": f"не удалось получить ссылку на поток: {ex}"}
+    pid = (form.get("pid") or "").strip()
+    new_title = (form.get("new_title") or "").strip()
+    if new_title:
+        ok, msg, pid = radio.ensure_playlist(new_title)
+        if not ok:
+            return {"ok": False, "error": msg}
+    elif not pid:
+        return {"ok": False, "error": "выберите плейлист"}
+    logo = stream.logo if stream.logo.startswith(("http://", "https://")) and '"' not in stream.logo else ""
+    ok, msg = radio.add_station(pid, name, stream.url, logo=logo)
+    return {"ok": ok, "message": msg, "pid": pid} if ok else {"ok": False, "error": msg}
+
+
+def _vtuner_play(form: dict) -> dict:
+    """▶ Играть: запомнить станцию в «Недавние» (Radio → vTuner) и включить её на ресивере через меню NET → сервер → Radio."""
+    from .radio_m3u import VTUNER_PID
+    if not _eiscp_enabled():
+        return {"ok": False, "error": "удалённое управление ресивером выключено"}
+    radio = _STATE.get("radio")
+    tree = _STATE.get("tree")
+    if radio is None or tree is None:
+        return {"ok": False, "error": "радио не настроено"}
+    name = _vt_clean_name(form.get("name") or "")
+    try:
+        stream = _vtuner().resolve((form.get("id") or "").strip(), (form.get("k") or "").strip())
+    except Exception as ex:                                      # noqa: BLE001
+        log.warning("vtuner resolve: %s", ex)
+        return {"ok": False, "error": f"не удалось получить ссылку на поток: {ex}"}
+    logo = stream.logo if stream.logo.startswith(("http://", "https://")) and '"' not in stream.logo else ""
+    idx = radio.vtuner_remember(name or stream.url, stream.url, logo)
+    if hasattr(tree, "bump_update_id"):
+        tree.bump_update_id()                       # ресивер перечитает список папки «Radio»
+    return _radio_play_station(VTUNER_PID, idx)
+
+
 def _radio_body(flash: str = "", view_pid: str = "") -> str:
     radio = _STATE.get("radio")
     if not radio:
@@ -4153,25 +4561,6 @@ def _radio_body(flash: str = "", view_pid: str = "") -> str:
 </script>
 """
 
-    auto_mp3 = bool(getattr(radio, "auto_mp3_suffix", True))
-    auto_chk = " checked" if auto_mp3 else ""
-    auto_hint = (
-        "При добавлении/редактировании к ссылке без аудио-расширения "
-        "добавляется <code>?.mp3</code> "
-        "(иначе ресивер может не выбрать декодер)."
-        if auto_mp3 else
-        "Суффикс <code>?.mp3</code> не добавляется — URL сохраняется как введён."
-    )
-
-    proxy_on = bool(getattr(radio, "proxy", True))
-    proxy_chk = " checked" if proxy_on else ""
-    proxy_hint = (
-        "Поток станции открывает эмулятор и пересылает ресиверу: работают станции "
-        "с https, редиректами и «ICY»-ответами, ресиверу не нужен прямой доступ к станции. "
-        "HLS (.m3u8) отдаётся обычным редиректом."
-        if proxy_on else
-        "Выключено: ресивер получает редирект и сам подключается к станции."
-    )
     retries_n = int(getattr(radio, "proxy_retries", 5) or 0)
     retries_hint = (
         f"При таймауте или обрыве потока эмулятор переподключается к той же станции (до {retries_n} раз подряд), "
@@ -4184,44 +4573,15 @@ def _radio_body(flash: str = "", view_pid: str = "") -> str:
     pop_min = int(getattr(pop, "min_minutes", 15) or 15)
     pop_days = int(getattr(pop, "keep_days", 30) or 30)
     pop_n = pop.count() if pop is not None else 0
-    pop_on = bool(getattr(radio, "popular_enabled", True)) and proxy_on
+    pop_on = bool(getattr(radio, "popular_enabled", True))
     pop_chk = " checked" if pop_on else ""
-    pop_dis = "" if proxy_on else " disabled"
-    pop_warn = "" if proxy_on else (
-        '<p style="color:var(--warn);font-size:13px;margin:8px 0 0">⚠ Проксирование радио выключено — '
-        'эмулятор не видит, сколько вы слушаете станцию, поэтому «Ваше популярное радио» отключено. '
-        'Включите проксирование выше, после этого можно будет поставить галку.</p>'
-    )
-    return f"""
-<div class="card">
-  <h2>Совместимость с ресивером</h2>
-  <form method="POST" action="/radio/auto_mp3">
-    <input type="hidden" name="view_pid" value="{html.escape(view_pid or "")}">
-    <label style="display:flex;align-items:flex-start;gap:10px;color:var(--text);font-size:14px;margin:0;cursor:pointer">
-      <input type="checkbox" name="auto_mp3_suffix" value="1"{auto_chk}
-             style="width:auto;margin-top:3px"
-             onchange="this.form.submit()">
-      <span>
-        <strong>Автоматически добавлять <code>?.mp3</code></strong>
-        <span class="muted" style="display:block;font-size:13px;margin-top:4px">{auto_hint}</span>
-      </span>
-    </label>
-  </form>
-</div>
+    return _radio_tabs("fav") + f"""
 <div class="card">
   <h2>Проксирование радио</h2>
-  <form method="POST" action="/radio/proxy">
-    <input type="hidden" name="view_pid" value="{html.escape(view_pid or "")}">
-    <label style="display:flex;align-items:flex-start;gap:10px;color:var(--text);font-size:14px;margin:0;cursor:pointer">
-      <input type="checkbox" name="radio_proxy" value="1"{proxy_chk}
-             style="width:auto;margin-top:3px"
-             onchange="this.form.submit()">
-      <span>
-        <strong>Отдавать радио через эмулятор (роутер)</strong>
-        <span class="muted" style="display:block;font-size:13px;margin-top:4px">{proxy_hint}</span>
-      </span>
-    </label>
-  </form>
+  <p class="muted" style="font-size:13px;margin:0 0 4px">
+    Радио всегда идёт через эмулятор: он сам открывает поток станции (https, редиректы, «ICY»-ответы)
+    и пересылает его ресиверу. HLS (.m3u8) отдаётся обычным редиректом.
+  </p>
   <form method="POST" action="/radio/proxy_retries" style="margin-top:14px">
     <input type="hidden" name="view_pid" value="{html.escape(view_pid or "")}">
     <label>Повторов при таймауте/обрыве потока (0 — не повторять)</label>
@@ -4239,18 +4599,17 @@ def _radio_body(flash: str = "", view_pid: str = "") -> str:
   <form method="POST" action="/radio/popular_enable">
     <input type="hidden" name="view_pid" value="{html.escape(view_pid or "")}">
     <label style="display:flex;align-items:flex-start;gap:10px;color:var(--text);font-size:14px;margin:0 0 10px;cursor:pointer">
-      <input type="checkbox" name="popular_enabled" value="1"{pop_chk}{pop_dis}
+      <input type="checkbox" name="popular_enabled" value="1"{pop_chk}
              style="width:auto;margin-top:3px"
              onchange="this.form.submit()">
       <span>
         <strong>Включить «Ваше популярное радио»</strong>
         <span class="muted" style="display:block;font-size:13px;margin-top:4px">
-          Работает только при включённом проксировании радио.
+          Учитывается время, пока ресивер держит поток станции.
         </span>
       </span>
     </label>
   </form>
-  {pop_warn}
   <form method="POST" action="/radio/popular">
     <input type="hidden" name="view_pid" value="{html.escape(view_pid or "")}">
     <label>Добавлять станцию, если слушаете подряд дольше (минут)</label>
@@ -4265,8 +4624,7 @@ def _radio_body(flash: str = "", view_pid: str = "") -> str:
 </div>
 <div class="card">
   <h2>Добавить радиостанцию</h2>
-  <p class="muted">Выберите M3U-файл, укажите название и ссылку.
-     {"Если в пути нет аудио-расширения, в конец добавляется <code>?.mp3</code> (например <code>…/ags96</code> → <code>…/ags96?.mp3</code>)." if auto_mp3 else "Ссылка сохраняется без изменений (авто-<code>?.mp3</code> выключен)."}</p>
+  <p class="muted">Выберите M3U-файл, укажите название и ссылку. Ссылка сохраняется без изменений.</p>
   <form method="POST" action="/radio/add">
     <label>Плейлист (файл)</label>
     {select_html}
@@ -4760,7 +5118,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
     zy = _STATE.get("zaycev")
     tree = _STATE.get("tree")
     site = (site or "deezer").lower()
-    if site not in ("deezer", "drivemusic", "yandex", "zvuk", "kion", "akniga", "promodj", "zaycev"):
+    if site not in ("deezer", "drivemusic", "yandex", "zvuk", "kion", "akniga", "promodj", "zaycev", "vtuner"):
         site = "deezer"
     try:
         page = max(1, int(page or 1))
@@ -4794,8 +5152,11 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
         + site_opt("akniga", "akniga.org (аудиокниги)", ak_ok)
         + site_opt("promodj", "PromoDJ", pdj_ok)
         + site_opt("zaycev", "Zaycev.net", zy_ok)
+        + site_opt("vtuner", "vTuner (интернет-радио)", _STATE.get("radio") is not None)
         + "</select>"
     )
+    if site == "vtuner":
+        return _search_vtuner_body(site_select, q)
 
     results_html = ""
     if q.strip():
@@ -6506,9 +6867,13 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
         rest = parent[6:] if parent.startswith("radio:") else ""
         if rest == "__popular__":
             trail.append({"title": "Ваше популярное радио", "index": None})
+        elif rest == "_vtuner":
+            trail.append({"title": "vTuner", "index": None})
+            trail.append({"title": "Недавние", "index": None})
         elif rest:
             # radio-edm or radio:radio-edm
             name = rest.split(":")[-1].replace("-", " ")
+            trail.append({"title": "Избранное", "index": None})
             trail.append({"title": name, "index": None})
         return trail
     if parent.startswith("zvuk:"):
@@ -6574,6 +6939,13 @@ def _is_id_ancestor(cid: str, target: str) -> bool:
     from urllib.parse import unquote as _uq
     cid, target = _uq(cid), _uq(target)
     if cid == target:
+        return True
+    # Radio: плейлисты лежат в «Избранное», «Недавние» — в «vTuner», хотя id у них без такого префикса
+    if cid == "radio:__fav__":
+        return target.startswith("radio:") and not any(
+            target == x or target.startswith(x + ":")
+            for x in ("radio:__popular__", "radio:__vt__", "radio:__fav__", "radio:_vtuner"))
+    if cid == "radio:__vt__" and target == "radio:_vtuner":
         return True
     if not target.startswith(cid):
         return False
@@ -6965,6 +7337,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     editable = (object_id == "files" or object_id.startswith("files:")) and _fe_enabled() and _fe_lib() is not None
     folder_cards, track_cards = [], []
     dl_sites: set = set()
+    has_vt = False
     for i, (kind, cid, _pid, title, res) in enumerate(rows):
         if kind == "container":
             card = (f'<a class="b-card b-folder" href="/browse?id={html.escape(cid, quote=True)}{eq}">'
@@ -7003,9 +7376,18 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
                        f'data-name="{html.escape(os.path.basename(_fe_cid_path(cid)) or title, quote=True)}"')
             fe_chk = ('<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>'
                       '<button type="button" class="fe-q" data-act="tags" title="Теги этого файла">✎</button>')
+        # станция из каталога vTuner (/stream/vt/<id>/<k>?n=<имя>) — кнопка ⭐ «В избранное» (окно выбора плейлиста)
+        fav_btn = ""
+        mv_ = re.search(r"/stream/vt/(\d{1,9})/([0-9a-fA-F]{16,128})(?:\?n=([^&#]*))?", res or "")
+        if mv_:
+            from urllib.parse import unquote as _unq
+            vt_name = (_unq(mv_.group(3) or "") or re.sub(r"\s*·\s*\d+k$", "", title)).strip()
+            fav_btn = (f'<button type="button" class="b-fav vt-fav" title="В избранное" data-id="{mv_.group(1)}" '
+                       f'data-k="{mv_.group(2)}" data-name="{html.escape(vt_name, quote=True)}">⭐</button>')
+            has_vt = True
         track_cards.append(
             f'<div class="b-card b-track"{dl_attr}{fe_attr}>{fe_chk}{chk}{ico}'
-            f'<span class="b-title">{html.escape(title)}</span>'
+            f'<span class="b-title">{html.escape(title)}</span>{fav_btn}'
             f'<form method="POST" action="/browse/play" class="b-play-form">'
             f'<input type="hidden" name="id" value="{html.escape(cid, quote=True)}">'
             + ('<input type="hidden" name="embed" value="1">' if embed else '') +
@@ -7079,6 +7461,8 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 .b-art{{width:46px;height:46px;border-radius:8px;object-fit:cover;background:var(--card2);flex:none}}
 .b-track{{padding:8px 14px}}
 .b-play-form{{margin:0;flex:none}}
+.b-fav{{flex:none;width:36px;height:36px;border-radius:50%;border:1px solid var(--line2);background:transparent;color:var(--muted);font-size:15px;line-height:1;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center}}
+.b-fav:hover{{color:var(--text);background:var(--card2)}}
 .b-play{{width:42px;height:42px;border-radius:50%;border:none;background:var(--acc);color:var(--acc-fg);font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(0,0,0,.25)}}
 .b-play:active{{transform:scale(.94)}}
 .b-sec{{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:18px 0 8px}}
@@ -7097,6 +7481,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 </div>
 <style>{_BROWSE_DL_CSS}</style>
 <script>{_BROWSE_DL_JS}</script>
+{_VT_ASSETS if has_vt else ''}
 {('<style>' + _FE_CSS + '</style><script>' + _FE_JS + '</script>') if editable else ''}
 """
 
@@ -8047,6 +8432,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
             h_ = (qs.get("host") or [""])[0]
             self._send_json(_radio_now_data(h_) if path == "/api/radio/now" else _radio_stations_data(h_))
             return
+        if path == "/api/radio/vt":
+            self._send_json(_radio_vt_data((qs.get("by") or ["Format"])[0], (qs.get("path") or [""])[0]))
+            return
         if path == "/api/search/tracks":
             self._send_json(_api_search_tracks((qs.get("site") or [""])[0], (qs.get("q") or [""])[0]))
             return
@@ -8198,8 +8586,28 @@ class WebUIHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(files.browse((qs.get("path") or [""])[0]))
             return
+        if path == "/api/vtuner/playlists":
+            self._send_json(_vt_playlists_data())
+            return
+        if path == "/api/vtuner/debug":
+            # сырой ответ страницы станции — если сайт vTuner поменял вёрстку и ссылка на поток не находится
+            try:
+                self._send_json(_vtuner().debug_play_page((qs.get("id") or [""])[0], (qs.get("k") or [""])[0]))
+            except Exception as ex:   # noqa: BLE001
+                self._send_json({"ok": False, "error": str(ex)})
+            return
         if path == "/radio":
             view_pid = (qs.get("pl") or [""])[0]
+            if (qs.get("tab") or [""])[0] == "vtuner":
+                try:
+                    body = _vtuner_body(by=(qs.get("by") or ["Format"])[0], cat=(qs.get("cat") or [""])[0],
+                                        page=(qs.get("page") or ["1"])[0], sort=(qs.get("sort") or [""])[0])
+                except Exception as ex:   # noqa: BLE001
+                    log.exception("vtuner tab")
+                    body = (_radio_tabs("vtuner") + '<div class="card"><h2>Ошибка</h2>'
+                            f'<p class="muted">{html.escape(str(ex))}</p></div>')
+                self._send_html(_page("Радио · vTuner", body, active="settings"))
+                return
             self._send_html(_page("Радио", _radio_body(view_pid=view_pid), active="settings"))
             return
         if path == "/search" and (qs.get("pick") or [""])[0]:
@@ -8316,6 +8724,20 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(_fe_handle(path, form))
             except Exception as e:   # noqa: BLE001
                 log.exception("files edit")
+                self._send_json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/vtuner/fav":
+            try:
+                self._send_json(_vtuner_fav(form))
+            except Exception as e:   # noqa: BLE001
+                log.exception("vtuner/fav")
+                self._send_json({"ok": False, "error": str(e)})
+            return
+        if path == "/api/vtuner/play":
+            try:
+                self._send_json(_vtuner_play(form))
+            except Exception as e:   # noqa: BLE001
+                log.exception("vtuner/play")
                 self._send_json({"ok": False, "error": str(e)})
             return
         if path == "/api/radio/play":
@@ -8853,32 +9275,6 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_html(_page("Радио", _radio_body(), flash=msg, active="settings"))
             return
 
-        if path == "/radio/proxy":
-            radio = _STATE.get("radio")
-            view_pid = (form.get("view_pid") or "").strip()
-            enabled = (form.get("radio_proxy") or "").strip() in ("1", "on", "true", "yes")
-            if radio:
-                radio.proxy = enabled
-            cfg = _cfg()
-            if "radio" not in cfg or not isinstance(cfg.get("radio"), dict):
-                cfg["radio"] = {}
-            cfg["radio"]["proxy"] = enabled
-            if not enabled and radio is not None and getattr(radio, "popular", None) is not None:
-                # без проксирования популярное радио работать не может — выключаем сами;
-                # снова включить можно будет только после включения проксирования
-                radio.popular_enabled = False
-                cfg["radio"]["popular_enabled"] = False
-            try:
-                _save_yaml(cfg, _config_path())
-            except Exception as e:
-                log.warning("save radio proxy: %s", e)
-            if enabled:
-                msg = "Проксирование радио включено. «Ваше популярное радио» можно включить в своей карточке"
-            else:
-                msg = "Проксирование радио выключено. «Ваше популярное радио» тоже выключено"
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
-            return
-
         if path == "/radio/proxy_retries":
             from .radio_m3u import clamp_proxy_retries
             radio = _STATE.get("radio")
@@ -8905,8 +9301,6 @@ class WebUIHandler(BaseHTTPRequestHandler):
             want = (form.get("popular_enabled") or "").strip() in ("1", "on", "true", "yes")
             if radio is None or getattr(radio, "popular", None) is None:
                 msg = "Популярное радио не инициализировано"
-            elif want and not bool(getattr(radio, "proxy", True)):
-                msg = "Сначала включите проксирование радио — без него популярное радио не работает"
             else:
                 radio.popular_enabled = want
                 cfg = _cfg()
@@ -8948,28 +9342,6 @@ class WebUIHandler(BaseHTTPRequestHandler):
             pop = getattr(radio, "popular", None) if radio else None
             if pop is not None:
                 pop.configure(min_minutes=mins, keep_days=days)
-            self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
-            return
-
-        if path == "/radio/auto_mp3":
-            radio = _STATE.get("radio")
-            view_pid = (form.get("view_pid") or "").strip()
-            enabled = (form.get("auto_mp3_suffix") or "").strip() in ("1", "on", "true", "yes")
-            if radio:
-                radio.auto_mp3_suffix = enabled
-            cfg = _cfg()
-            if "radio" not in cfg or not isinstance(cfg.get("radio"), dict):
-                cfg["radio"] = {}
-            cfg["radio"]["auto_mp3_suffix"] = enabled
-            try:
-                _save_yaml(cfg, _config_path())
-            except Exception as e:
-                log.warning("save auto_mp3_suffix: %s", e)
-            msg = (
-                "Авто-суффикс ?.mp3 включён"
-                if enabled else
-                "Авто-суффикс ?.mp3 выключен"
-            )
             self._send_html(_page("Радио", _radio_body(view_pid=view_pid), flash=msg, active="settings"))
             return
 
@@ -9469,13 +9841,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                     from .radio_m3u import resolve_radio_folder
                     radio.folder = resolve_radio_folder(cfg["radio"].get("folder") or "")
                     radio.reload_on_browse = bool(cfg["radio"].get("reload_on_browse", True))
-                    if "proxy" in (cfg.get("radio") or {}):
-                        radio.proxy = bool(cfg["radio"].get("proxy", True))
                     if "proxy_retries" in (cfg.get("radio") or {}):
                         from .radio_m3u import clamp_proxy_retries
                         radio.proxy_retries = clamp_proxy_retries(cfg["radio"].get("proxy_retries"))
-                    if "auto_mp3_suffix" in (cfg.get("radio") or {}):
-                        radio.auto_mp3_suffix = bool(cfg["radio"].get("auto_mp3_suffix", True))
                     if getattr(radio, "popular", None) is not None:
                         _pe = (cfg.get("radio") or {}).get("popular_enabled")
                         if isinstance(_pe, str):
