@@ -1,0 +1,28 @@
+/* Winamp: 02-sidebar */
+/* ---------- боковая панель = главное окно ---------- */
+§ .side{background:var(--face);border-right:2px solid #000;box-shadow:inset -1px 0 0 var(--hi),inset 1px 0 0 var(--hi);padding:0 8px 10px}
+§ .brand{margin:0 -8px 10px;padding:5px 8px;gap:8px;background:linear-gradient(#5d5d86,#34344f);
+  border-bottom:1px solid #000;box-shadow:inset 0 1px 0 #8f8fba}
+§ .mark{width:30px;height:30px;border-radius:0;box-shadow:0 0 0 1px #000}
+§ .mark svg{border-radius:0}
+§ .bname{font:700 12px/1.1 var(--sans);text-transform:uppercase;letter-spacing:.14em;color:#fff;text-shadow:0 1px 0 #000}
+§ .bsub{font-size:9px;letter-spacing:.1em;color:var(--lcd);margin-top:2px;text-shadow:0 0 4px rgba(0,224,0,.6)}
+§ nav{display:block;background:#000;border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);padding:2px 0 4px}
+§ .navgrp{font-size:9.5px;letter-spacing:.14em;color:#6c71a3;padding:8px 8px 2px}
+§ .side a.nav{border-radius:0;padding:4px 8px;gap:8px;color:var(--lcd);font:400 12px var(--sans);transition:none}
+§ .side a.nav svg{width:14px;height:14px;stroke-width:1.6}
+§ .side a.nav:hover{color:#9dff9d;background:#0a0a3a}
+§ .side a.nav.active{color:#fff;background:var(--sel);box-shadow:none}
+§ .side a.nav.active::before{display:none}
+§ .side-foot{padding-top:10px;gap:8px}
+§ .srv{border-radius:0;background:#000;border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);padding:6px 8px}
+§ .srv b{font:400 11px var(--mono);color:var(--lcd);text-shadow:0 0 4px rgba(0,224,0,.5)}
+§ .srv span{font-size:10.5px;color:var(--lcd-dim)}
+§ .dot{border-radius:0;width:7px;height:7px;box-shadow:0 0 6px var(--lcd);animation:none}
+§ .tgl{display:none}
+§ .skin-pick select{border-radius:0}
+
+/* ---------- верхняя панель (телефон) ---------- */
+§ .topbar{background:linear-gradient(#5d5d86,#34344f);border-bottom:1px solid #000;backdrop-filter:none}
+§ .burger{border-radius:0;background:var(--chrome);border:1px solid;border-color:#9a9ab8 #14141f #14141f #9a9ab8;color:#fff}
+§ .topbar .t{font:700 12px var(--sans);letter-spacing:.12em;text-transform:uppercase;color:#fff}

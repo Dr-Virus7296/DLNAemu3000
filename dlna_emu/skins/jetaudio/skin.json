@@ -1,0 +1,8 @@
+{
+  "name": "jetAudio",
+  "description": "В стиле jetAudio: тёмный металл, серебристые клавиши, голубой LCD-дисплей",
+  "order": 40,
+  "files": [
+    "skin.css"
+  ]
+}

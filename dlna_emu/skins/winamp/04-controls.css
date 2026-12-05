@@ -1,0 +1,36 @@
+/* Winamp: 04-controls */
+/* ---------- поля ввода = LCD ---------- */
+§ label{color:#9aa0cf;font-size:12px}
+§ input,§ select,§ textarea{background:#000;color:var(--lcd);border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);
+  border-radius:0;font:400 13px var(--mono);padding:6px 8px}
+§ input::placeholder,§ textarea::placeholder{color:var(--lcd-dim);opacity:1}
+§ input:focus,§ select:focus,§ textarea:focus{outline:1px solid var(--lcd);outline-offset:0;border-color:var(--lo) var(--hi) var(--hi) var(--lo);box-shadow:none}
+§ input[type=checkbox],§ input[type=radio]{accent-color:var(--lcd);padding:0}
+§ select option{background:#000;color:var(--lcd)}
+§ input[type=file]{color:var(--text)}
+§ input[type=range]{padding:0;background:transparent;border:0}
+
+/* ---------- кнопки = хромированные ---------- */
+§ button,§ .btn{border:1px solid;border-color:#a2a2c0 #14141f #14141f #a2a2c0;border-radius:0;background:var(--chrome);color:#fff;
+  font:700 11.5px var(--sans);text-transform:uppercase;letter-spacing:.05em;padding:5px 12px;text-shadow:0 1px 0 #000;
+  box-shadow:0 0 0 1px #000;transition:none}
+§ button:hover,§ .btn:hover{opacity:1;filter:brightness(1.18)}
+§ button:active,§ .btn:active{transform:none;border-color:#14141f #a2a2c0 #a2a2c0 #14141f;background:var(--chrome-in)}
+§ button:disabled{opacity:.4;filter:none}
+§ button.ghost,§ .btn.ghost{background:linear-gradient(#44445f,#2d2d44);color:#d2d6f0}
+§ button.ghost:hover,§ .btn.ghost:hover{background:linear-gradient(#55557a,#3a3a58);border-color:#a2a2c0 #14141f #14141f #a2a2c0;opacity:1}
+§ button.small,§ .btn.small{padding:3px 9px;font-size:11px;border-radius:0}
+§ .icon-btn{border-radius:0;width:26px;height:26px;background:var(--chrome);border:1px solid;border-color:#a2a2c0 #14141f #14141f #a2a2c0;color:#fff}
+§ .icon-btn:hover{color:#fff;border-color:#a2a2c0 #14141f #14141f #a2a2c0;filter:brightness(1.18)}
+§ .seg{border-radius:0;border:1px solid #000}
+§ .seg button{border:0;background:var(--chrome);box-shadow:none}
+§ .seg button.on{background:#000;color:var(--lcd);text-shadow:0 0 4px rgba(0,224,0,.6);border-color:transparent}
+
+/* ---------- бейджи, уведомления ---------- */
+§ .badge{border-radius:0;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase}
+§ .badge.ok{background:#000;color:var(--lcd);border:1px solid #0b5a0b;text-shadow:0 0 4px rgba(0,224,0,.6)}
+§ .badge.off{border-color:#4a4a68;color:var(--muted)}
+§ .flash{background:#000;color:var(--lcd);border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);border-left:3px solid var(--lcd);border-radius:0;font-family:var(--mono);font-size:12.5px}
+§ .flash.err{background:#1a0000;color:#ff6a5a;border-left:3px solid #ff3a2a}
+§ .rx-toast{border-radius:0;background:var(--face);border:1px solid;border-color:var(--hi) var(--lo) var(--lo) var(--hi);box-shadow:0 0 0 1px #000,0 6px 16px rgba(0,0,0,.5)}
+§ .muted{color:var(--muted)}

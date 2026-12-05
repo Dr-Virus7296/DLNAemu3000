@@ -1,0 +1,8 @@
+{
+  "name": "Windows Vista",
+  "description": "В стиле Windows Vista «Aero»: тёмное стекло, глянцевые кнопки, бирюзовое свечение",
+  "order": 60,
+  "files": [
+    "skin.css"
+  ]
+}

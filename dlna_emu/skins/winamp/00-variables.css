@@ -1,0 +1,16 @@
+/* Winamp: 00-variables */
+/* ---------- палитра ---------- */
+:root[data-skin="winamp"][data-theme]{
+  --bg:#161622; --bg2:#000; --card:#2b2b3f; --card2:#3a3a56;
+  --line:#0b0b14; --line2:#5d5d80; --text:#d2d6f0; --text2:#aeb3d6; --muted:#8a8fb8;
+  --acc:#00e000; --acc-fg:#000; --acc-soft:rgba(0,224,0,.12);
+  --ok:#00e000; --ok-bg:#001a00; --err:#ff5a4a; --err-bg:#2a0a08; --warn:#e0c000;
+  --shadow:none;
+  --sans:Tahoma,Verdana,"Segoe UI",Arial,sans-serif;
+  --mono:"Lucida Console","Courier New",ui-monospace,Consolas,monospace;
+  --lcd:#00e000; --lcd-dim:#0b7a0b; --face:#2b2b3f; --hi:#5d5d80; --lo:#0b0b14; --sel:#0000c6;
+  --chrome:linear-gradient(#80809f 0%,#5a5a76 48%,#46465e 52%,#5d5d7a 100%);
+  --chrome-in:linear-gradient(#46465e 0%,#55556f 50%,#6a6a88 100%);
+  --groove:repeating-linear-gradient(to bottom,#8c8cb6 0 1px,#14141f 1px 2px);
+  color-scheme:dark;
+}

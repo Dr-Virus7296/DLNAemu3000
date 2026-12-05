@@ -1,0 +1,79 @@
+/* GTA Vice City: оформление веб-панели (интерфейс не меняется). Сгенерировано gen_skins.py */
+:root[data-skin="vicecity"][data-theme]{--bg:#1b0f3a;--bg2:#141517;--card:rgba(30,12,60,.8);--card2:rgba(20,8,44,.85);--line:#ff3ea5;--line2:#ff3ea5;--text:#ffffff;--text2:#ffffff;--muted:#c9b3ff;--acc:#ff3ea5;--acc-fg:#ffffff;--acc-soft:#ff3ea526;--shadow:0 6px 18px rgba(0,0,0,.45);--sans:"Arial Narrow","Helvetica Neue",Arial,sans-serif;--mono:Consolas,monospace;color-scheme:dark;--sk-body:radial-gradient(circle at 50% 70%,#ffd36a 0,#ff8a5c 7%,transparent 18%),linear-gradient(#1b0f3a 0,#5a1a8a 35%,#ff3ea5 62%,#ff9a5c 70%,#0a7a9a 71%,#03344a 100%);--sk-sel:#ff3ea5;--sk-sel-fg:#ffffff;--sk-link:#3ff3ff;--sk-r:6px;--sk-r-btn:999px;--sk-r-card:10px;--sk-r-head:6px;--sk-r-img:6px;--sk-r-round:50%;--sk-side:linear-gradient(#1b0f3a,#0d0726);--sk-side-border:0;--sk-side-shadow:none;--sk-head:linear-gradient(90deg,#ff3ea5,#3ff3ff);--sk-head-fg:#1b0f3a;--sk-head-sub:#1b0f3a;--sk-head-shadow:0 2px 0 rgba(0,0,0,.4);--sk-title-font:"Brush Script MT","Segoe Script","Lucida Handwriting",cursive;--sk-navgrp:#c9b3ff;--sk-nav-fg:#ffffff;--sk-nav-hover:#ff3ea51f;--sk-nav-hover-fg:#ff3ea5;--sk-nav-on:#3ff3ff;--sk-nav-on-fg:#1b0f3a;--sk-nav-on-shadow:none;--sk-eyebrow:#c9b3ff;--sk-h1:#ffffff;--sk-h1-shadow:3px 3px 0 #ff3ea5,6px 6px 0 #3ff3ff;--sk-h1-ls:.02em;--sk-card:rgba(30,12,60,.8);--sk-card-border:1px solid #ff3ea5;--sk-card-shadow:0 8px 22px rgba(0,0,0,.45);--sk-card2:rgba(20,8,44,.85);--sk-h2:#ff3ea5;--sk-stat:#3ff3ff;--sk-stat-font:"Brush Script MT","Segoe Script","Lucida Handwriting",cursive;--sk-stat-shadow:0 0 10px rgba(63,243,255,.7);--sk-input:#120830;--sk-input-fg:#ffffff;--sk-input-border:1px solid #ff3ea5;--sk-btn:linear-gradient(90deg,#ff3ea5,#ff7ac6);--sk-btn-fg:#ffffff;--sk-btn-border:0;--sk-btn-shadow:0 3px 0 rgba(0,0,0,.5);--sk-btn-ts:none;--sk-ghost:transparent;--sk-ghost-fg:#ffffff;--sk-ghost-border:1px solid #ff3ea5;--sk-on:#ff3ea5;--sk-on-fg:#ffffff;--sk-th:rgba(20,8,44,.85);--sk-th-fg:#ff3ea5;--sk-code:#120830;--sk-code-fg:#ff3ea5;--sk-meter:linear-gradient(90deg,#3ff3ff,#ff3ea5);--sk-player:linear-gradient(#2a1050,#120830);--sk-player-border:2px solid #ff3ea5;--sk-player-shadow:none;--sk-np:#3ff3ff;--sk-np-font:"Brush Script MT","Segoe Script","Lucida Handwriting",cursive;--sk-np-shadow:0 0 6px rgba(63,243,255,.8);--sk-np-big:#ffffff;--sk-big:linear-gradient(90deg,#ff3ea5,#ff7ac6);--sk-big-fg:#ffffff}
+
+/* ---------- основа ---------- */
+/* панель по умолчанию монохромная (фильтр grayscale) — у цветного скина цвета живые */
+§ img:not(.dev-art):not(.color-img){filter:none}
+§ main>*:not(.keep-color){filter:none}
+§ .keep-color h2,§ .keep-color p,§ .keep-color .dev-meta,§ .keep-color .dev-title,§ .keep-color .dev-art-ph{filter:none}
+§ body{font-family:var(--sans);background:var(--sk-body);background-attachment:fixed}
+§ ::selection{background:var(--sk-sel);color:var(--sk-sel-fg)}
+§ a{color:var(--sk-link)}
+§ hr{border-color:var(--line)}
+§ img{border-radius:var(--sk-r-img)}
+/* ---------- боковая панель ---------- */
+§ .side{background:var(--sk-side);border-right:var(--sk-side-border);box-shadow:var(--sk-side-shadow)}
+§ .brand{background:var(--sk-head);border-radius:var(--sk-r-head);box-shadow:var(--sk-head-shadow);padding:8px 10px}
+§ .bname{color:var(--sk-head-fg);font-family:var(--sk-title-font)}
+§ .bsub{color:var(--sk-head-sub)}
+§ .navgrp{color:var(--sk-navgrp)}
+§ .side a.nav{color:var(--sk-nav-fg);border-radius:var(--sk-r)}
+§ .side a.nav:hover{background:var(--sk-nav-hover);color:var(--sk-nav-hover-fg)}
+§ .side a.nav.active{background:var(--sk-nav-on);color:var(--sk-nav-on-fg);box-shadow:var(--sk-nav-on-shadow)}
+§ .srv{background:var(--sk-card2);border:var(--sk-card-border);border-radius:var(--sk-r-card)}
+/* ---------- шапка (телефон) ---------- */
+§ .topbar{background:var(--sk-head);box-shadow:var(--sk-head-shadow)}
+§ .topbar .t{color:var(--sk-head-fg);font-family:var(--sk-title-font)}
+/* ---------- заголовок страницы ---------- */
+§ .eyebrow{color:var(--sk-eyebrow)}
+§ .pagehead h1{font-family:var(--sk-title-font);color:var(--sk-h1);text-shadow:var(--sk-h1-shadow);letter-spacing:var(--sk-h1-ls)}
+/* ---------- карточки ---------- */
+§ .card,§ .stat,§ details.settings-spoiler,§ .rx-toast,§ .rsf-box,§ .npg-toast{background:var(--sk-card);border:var(--sk-card-border);
+  border-radius:var(--sk-r-card);box-shadow:var(--sk-card-shadow)}
+§ .card h2{color:var(--sk-h2);font-family:var(--sk-title-font)}
+§ details.settings-spoiler>summary,§ .settings-link{background:var(--sk-head);color:var(--sk-head-fg);border-radius:var(--sk-r-head)}
+§ .stat-v{color:var(--sk-stat);font-family:var(--sk-stat-font);text-shadow:var(--sk-stat-shadow)}
+§ .tile,§ .search-card{background:var(--sk-card2);border:var(--sk-card-border);border-radius:var(--sk-r-card)}
+§ .tile:hover,§ .search-card:hover{background:var(--sk-nav-hover)}
+/* ---------- поля и кнопки ---------- */
+§ input,§ select,§ textarea{background:var(--sk-input);color:var(--sk-input-fg);border:var(--sk-input-border);border-radius:var(--sk-r);font-family:var(--sans)}
+§ input[type=range]{background:transparent;border:0;accent-color:var(--acc)}
+§ input[type=checkbox],§ input[type=radio]{accent-color:var(--acc)}
+§ button,§ .btn,§ .icon-btn,§ .qhead .qbtn{background:var(--sk-btn);color:var(--sk-btn-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-btn);
+  box-shadow:var(--sk-btn-shadow);text-shadow:var(--sk-btn-ts);font-family:var(--sans)}
+§ button:hover,§ .btn:hover,§ .icon-btn:hover{filter:brightness(1.07);opacity:1}
+§ button:active,§ .btn:active{filter:brightness(.93)}
+§ button.ghost,§ .btn.ghost{background:var(--sk-ghost);color:var(--sk-ghost-fg);border:var(--sk-ghost-border);text-shadow:none}
+§ .seg{border-radius:var(--sk-r-btn)}
+§ .seg button.on,§ .npg-tabs button.on,§ .out-pick button.on{background:var(--sk-on);color:var(--sk-on-fg);border-color:transparent}
+§ .badge{border-radius:var(--sk-r)}
+§ .flash{background:var(--sk-card2);border-radius:var(--sk-r-card);border-left:3px solid var(--acc)}
+/* ---------- таблицы, списки ---------- */
+§ table{background:var(--sk-card2);border-radius:var(--sk-r-card)}
+§ th{background:var(--sk-th);color:var(--sk-th-fg)}
+§ tbody tr:hover td{background:var(--sk-nav-hover)}
+§ .qi.cur,§ .ex-row a:hover{background:var(--sk-sel)}
+§ .qi.cur .qn{color:var(--sk-sel-fg)}
+§ .logs,§ code{background:var(--sk-code);color:var(--sk-code-fg);border-radius:var(--sk-r)}
+§ .bar{background:var(--sk-input);border-radius:var(--sk-r)}
+§ .bar>i,§ .ycol>i{background:var(--sk-meter)}
+/* ---------- плеер ---------- */
+§ .player,§ #lp-bar{background:var(--sk-player);border-top:var(--sk-player-border);box-shadow:var(--sk-player-shadow)}
+§ .np-title{color:var(--sk-np);font-family:var(--sk-np-font);text-shadow:var(--sk-np-shadow)}
+§ .np-art,§ .np-tile,§ .npg-cover,§ .npg-art,§ .dev-art,§ #lp-bar .lp-art{border-radius:var(--sk-r-img)}
+§ .npg-title{font-family:var(--sk-title-font);color:var(--sk-np-big);text-shadow:var(--sk-np-shadow)}
+§ .npg-prog{color:var(--sk-np)}
+§ .npg-b{background:var(--sk-btn);color:var(--sk-btn-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-round);box-shadow:var(--sk-btn-shadow)}
+§ .npg-b.big{background:var(--sk-big);color:var(--sk-big-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-round);box-shadow:var(--sk-btn-shadow)}
+§ .npg-tabs{background:var(--sk-card2);border-radius:var(--sk-r-card) var(--sk-r-card) 0 0}
+§ .npg-panel,§ .qlist,§ .lyr,§ .ab{background:var(--sk-card)}
+§ .ln.on{color:var(--sk-np)}
+§ body.embed{background:var(--sk-body)}
+/* ---------- всплывающие меню: сплошной фон (поверх списка не просвечивает), пункты — строки, а не кнопки ---------- */
+§ .qmenu,§ .npg-sleep-menu{background:var(--bg);border:var(--sk-card-border);border-radius:var(--sk-r-card);
+  box-shadow:0 12px 32px rgba(0,0,0,.45);backdrop-filter:none;-webkit-backdrop-filter:none}
+§ .qmi{background:transparent;color:var(--text);border:0;box-shadow:none;text-shadow:none;border-radius:var(--sk-r);filter:none;clip-path:none}
+§ .qmi:hover,§ .qmi:focus-visible{background:var(--sk-nav-hover);color:var(--sk-nav-hover-fg);filter:none;transform:none}
+§ .qmi small{color:var(--muted)}
+§ .pagehead h1{font-style:italic;font-size:42px}
+§ .card,§ .side,§ .player{backdrop-filter:blur(6px)}

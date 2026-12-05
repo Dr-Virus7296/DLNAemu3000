@@ -1,0 +1,8 @@
+{
+  "name": "Windows XP",
+  "description": "В стиле Windows XP «Luna»: синие заголовки окон, зелёная кнопка «Пуск», бежевые окна, Tahoma",
+  "order": 50,
+  "files": [
+    "skin.css"
+  ]
+}

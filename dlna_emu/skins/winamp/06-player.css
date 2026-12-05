@@ -1,0 +1,85 @@
+/* Winamp: 06-player */
+/* ---------- нижний плеер = мини-окно Winamp ---------- */
+§ .player{background:linear-gradient(#3d3d5a,#2b2b3f);backdrop-filter:none;border-top:2px solid var(--hi);box-shadow:0 -1px 0 #000}
+§ .np-title{font:400 13px var(--mono);color:var(--lcd);text-shadow:0 0 5px rgba(0,224,0,.55);text-transform:uppercase}
+§ .np-sub,§ .np-src{color:var(--lcd-dim)}
+§ .np-main{background:#000;border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);padding:3px 8px}
+§ .np-count{border-radius:0;background:#000;border-color:var(--lo);color:var(--lcd)}
+§ .eq i{width:4px;border-radius:0;background:linear-gradient(to top,#00e000 0%,#a8e000 55%,#e0e000 75%,#e00000 100%) bottom/100% 22px no-repeat}
+§ .player.idle .eq i{background:#2a3a2a}
+§ .player.idle .np-title{color:var(--lcd-dim)}
+
+/* ---------- страница «Воспроизведение» ---------- */
+§ .npg-cover{border-radius:0;box-shadow:0 0 0 1px #000;border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo);background:#000}
+§ .npg-art{border-radius:0}
+§ .npg-ph{color:var(--lcd-dim)}
+§ .npg-title{font:400 19px/1.25 var(--mono);color:var(--lcd);text-shadow:0 0 6px rgba(0,224,0,.55);text-transform:uppercase;letter-spacing:.02em}
+§ .npg-artist{color:#e6f8e6;opacity:1;font-family:var(--mono);font-size:14px;font-weight:400}
+§ .npg-album{color:var(--lcd-dim);font-family:var(--mono)}
+§ .npg-badge,§ .npg-usb{border-radius:0;background:#000;color:var(--lcd);border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo)}
+§ .npg-prog{color:var(--lcd);text-shadow:0 0 4px rgba(0,224,0,.5)}
+§ .npg-save-msg{color:var(--lcd-dim);font-family:var(--mono)}
+§ .npg-bar::before{height:9px;margin-top:-4.5px;border-radius:0;background:#000;border:1px solid;border-color:var(--lo) var(--hi) var(--hi) var(--lo)}
+§ .npg-bar i{height:7px;margin-top:-3.5px;border-radius:0;left:1px;background:linear-gradient(#5dff5d,#00b800 55%,#007a00)}
+§ .npg-bar b{opacity:1;width:20px;height:11px;margin:-5.5px 0 0 -10px;border-radius:0;background:var(--chrome);border:1px solid;border-color:#a2a2c0 #14141f #14141f #a2a2c0;box-shadow:none}
+§ .npg-bar:hover::before,§ .npg-bar:hover i,§ .npg-bar.drag::before,§ .npg-bar.drag i{height:9px;margin-top:-4.5px}
+§ .npg-bar:hover i,§ .npg-bar.drag i{height:7px;margin-top:-3.5px}
+§ .npg-bar.off b{display:none}
+§ .npg-b{border-radius:0;width:44px;height:34px;background:var(--chrome);border:1px solid;border-color:#a2a2c0 #14141f #14141f #a2a2c0;color:#fff;box-shadow:0 0 0 1px #000}
+§ .npg-b:hover{background:var(--chrome);filter:brightness(1.18)}
+§ .npg-b:active{background:var(--chrome-in);border-color:#14141f #a2a2c0 #a2a2c0 #14141f}
+§ .npg-b svg{width:18px;height:18px}
+§ .npg-b.big{width:64px;height:44px;background:var(--chrome);color:#fff}
+§ .npg-b.big:hover{background:var(--chrome);opacity:1;filter:brightness(1.18)}
+§ .npg-b.big svg{width:24px;height:24px}
+§ .npg-b.tg{color:#8a8fb8;background:linear-gradient(#44445f,#2d2d44)}
+§ .npg-b.tg.on{color:var(--lcd);background:#000;border-color:#14141f #a2a2c0 #a2a2c0 #14141f;text-shadow:0 0 4px rgba(0,224,0,.6)}
+§ .npg-vol .npg-b{width:34px;height:30px;border-color:#a2a2c0 #14141f #14141f #a2a2c0}
+§ .npg-volv,§ .npg-kv{font-family:var(--mono);color:var(--lcd);text-shadow:0 0 4px rgba(0,224,0,.5)}
+§ .npg-knob{border-radius:50%;background:radial-gradient(circle at 35% 30%,#8c8cae,#46465e 60%,#2b2b3f);border:2px solid #14141f;box-shadow:0 0 0 1px var(--hi)}
+§ .npg-knob i{background:var(--lcd);border-radius:0;box-shadow:0 0 5px var(--lcd)}
+§ .npg-knob::after{border-color:#14141f}
+§ .npg-dev{color:var(--lcd-dim)}
+§ .npg-tabs{border-bottom:1px solid #000;background:linear-gradient(#5d5d86,#34344f);padding:5px 6px;gap:3px}
+§ .npg-tabs button{border-radius:0;background:linear-gradient(#44445f,#2d2d44);color:#c7cbe8;border:1px solid;border-color:#7d7da0 #14141f #14141f #7d7da0;padding:4px 14px;font:700 11px var(--sans);letter-spacing:.06em;text-transform:uppercase}
+§ .npg-tabs button:hover{color:#fff;filter:brightness(1.2)}
+§ .npg-tabs button.on{background:#000;color:var(--lcd);border-color:#14141f #7d7da0 #7d7da0 #14141f;text-shadow:0 0 4px rgba(0,224,0,.6)}
+§ .npg-panel{background:#000}
+§ .qlist,§ .ab,§ .lyr{background:#000}
+§ .qi{padding:5px 12px;border-bottom:1px solid #0c0c16}
+§ .qi .qa{border-radius:0}
+§ .qi .qn{font:400 12.5px var(--sans);color:var(--lcd)}
+§ .qi .qs{color:var(--lcd-dim);font-size:11.5px}
+§ .qi .qd,§ .qi .qx{color:#6c71a3}
+§ .qi.cur{background:var(--sel)}
+§ .qi.cur .qn{color:#fff}
+§ .qi.cur .qs,§ .qi.cur .qd,§ .qi.cur .qx{color:#b8c0ff}
+§ .qi.pl:hover,§ .qi.dir:hover{background:#0a0a3a}
+§ .qhead{background:#14142a;color:#9aa0cf;border-bottom:1px solid #000;padding:6px 12px}
+§ .qhead .qbtn{border-radius:0;background:var(--chrome);border:1px solid;border-color:#a2a2c0 #14141f #14141f #a2a2c0;color:#fff;
+  font:700 11px var(--sans);text-transform:uppercase;letter-spacing:.04em;text-shadow:0 1px 0 #000;padding:3px 9px}
+§ .qhead .qbtn:hover:not(:disabled){background:var(--chrome);filter:brightness(1.18)}
+§ .qhead .qbtn.on,§ .qhead .qbtn[aria-expanded=true]{background:#000;color:var(--lcd);border-color:#14141f #a2a2c0 #a2a2c0 #14141f}
+§ .qmenu{border-radius:0;background:var(--face);border:1px solid;border-color:var(--hi) var(--lo) var(--lo) var(--hi);box-shadow:0 0 0 1px #000,0 10px 24px rgba(0,0,0,.6);padding:2px}
+§ .qmi{border-radius:0;color:var(--lcd);background:#000;font-family:var(--sans)}
+§ .qmi:hover{background:var(--sel);color:#fff}
+§ .qmi small{color:var(--lcd-dim)}
+§ .qmi:hover small{color:#b8c0ff}
+§ .qm-sep{background:#14141f}
+§ .cat-frame{background:var(--face)}
+§ .cat-load{background:rgba(0,0,0,.78);color:var(--lcd)}
+§ .spin{border-color:#1d3a1d;border-top-color:var(--lcd);border-radius:50%}
+§ .ln{color:#2f8f2f}
+§ .ln.on{color:var(--lcd);text-shadow:0 0 6px rgba(0,224,0,.55)}
+§ .lyr-off{color:var(--lcd)}
+§ .lyr-off button{border-radius:0}
+§ .rh-row{border-color:#10101c}
+§ .rsf-box{border-radius:0;background:var(--face);border:1px solid;border-color:var(--hi) var(--lo) var(--lo) var(--hi)}
+§ .npg-toast{border-radius:0;background:var(--face);border:1px solid;border-color:var(--hi) var(--lo) var(--lo) var(--hi);color:#fff}
+§ .fs-list{border-radius:0;background:#000}
+§ .fs-row{border-bottom:1px solid #10101c;color:var(--lcd)}
+§ .fs-row .fn small{color:var(--lcd-dim)}
+
+/* ---------- встроенный каталог во фрейме ---------- */
+§ body.embed{background:var(--face)}
+§ body.embed main{padding-top:14px}

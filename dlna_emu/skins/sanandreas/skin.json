@@ -1,0 +1,8 @@
+{
+  "name": "GTA San Andreas",
+  "description": "В стиле San Andreas (Лос-Сантос, 1992): «зелёный район», тёплый закат над пустыней, золото и чёрный",
+  "order": 200,
+  "files": [
+    "skin.css"
+  ]
+}

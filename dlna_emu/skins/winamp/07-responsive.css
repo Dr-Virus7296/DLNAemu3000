@@ -1,0 +1,6 @@
+/* Winamp: 07-responsive */
+@media (max-width:700px){
+  § .pagehead h1{font-size:18px}
+  § main{padding-top:14px}
+  § .stat-v{font-size:19px}
+}

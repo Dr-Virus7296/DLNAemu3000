@@ -1,0 +1,83 @@
+/* Киберпанк: оформление веб-панели (интерфейс не меняется). Сгенерировано gen_skins.py */
+:root[data-skin="cyber"][data-theme]{--bg:#0a0a0f;--bg2:#000;--card:#12121a;--card2:#191924;--line:#2a2a38;--line2:#fcee0a;--text:#e8f6ff;--text2:#c6dbe8;--muted:#7f93a3;--acc:#fcee0a;--acc-fg:#000;--acc-soft:rgba(252,238,10,.12);--shadow:0 8px 24px rgba(0,0,0,.6);--sans:"Rajdhani","Orbitron","Segoe UI",Arial,sans-serif;--mono:"Share Tech Mono",Consolas,monospace;color-scheme:dark;--sk-body:repeating-linear-gradient(0deg,rgba(0,240,255,.04) 0 1px,transparent 1px 4px),linear-gradient(135deg,#0a0a0f 0,#120a14 60%,#1a0710);--sk-sel:#fcee0a;--sk-sel-fg:#000;--sk-link:#00f0ff;--sk-r:0;--sk-r-btn:0;--sk-r-card:0;--sk-r-head:0;--sk-r-img:0;--sk-r-round:0;--sk-side:#08080c;--sk-side-border:2px solid #fcee0a;--sk-side-shadow:none;--sk-head:#fcee0a;--sk-head-fg:#000;--sk-head-sub:#7a0018;--sk-head-shadow:4px 4px 0 #ff003c;--sk-title-font:"Orbitron","Rajdhani","Arial Black",sans-serif;--sk-navgrp:#ff003c;--sk-nav-fg:#c6dbe8;--sk-nav-hover:rgba(0,240,255,.08);--sk-nav-hover-fg:#00f0ff;--sk-nav-on:#fcee0a;--sk-nav-on-fg:#000;--sk-nav-on-shadow:3px 3px 0 #ff003c;--sk-eyebrow:#ff003c;--sk-h1:#fcee0a;--sk-h1-shadow:2px 0 0 #ff003c,-2px 0 0 #00f0ff;--sk-h1-ls:.06em;--sk-card:#111118;--sk-card-border:1px solid #2f2f3f;--sk-card-shadow:inset 3px 0 0 #fcee0a,0 8px 22px rgba(0,0,0,.55);--sk-card2:#0c0c12;--sk-h2:#fcee0a;--sk-stat:#00f0ff;--sk-stat-font:var(--mono);--sk-stat-shadow:0 0 8px rgba(0,240,255,.7);--sk-input:#07070b;--sk-input-fg:#00f0ff;--sk-input-border:1px solid #00f0ff;--sk-btn:#fcee0a;--sk-btn-fg:#000;--sk-btn-border:0;--sk-btn-shadow:3px 3px 0 #ff003c;--sk-btn-ts:none;--sk-ghost:transparent;--sk-ghost-fg:#00f0ff;--sk-ghost-border:1px solid #00f0ff;--sk-on:#ff003c;--sk-on-fg:#fff;--sk-th:#0c0c12;--sk-th-fg:#fcee0a;--sk-code:#07070b;--sk-code-fg:#fcee0a;--sk-meter:repeating-linear-gradient(90deg,#fcee0a 0 10px,#0a0a0f 10px 12px);--sk-player:#08080c;--sk-player-border:2px solid #fcee0a;--sk-player-shadow:0 -3px 0 #ff003c;--sk-np:#00f0ff;--sk-np-font:var(--mono);--sk-np-shadow:0 0 6px rgba(0,240,255,.8);--sk-np-big:#fcee0a;--sk-big:#fcee0a;--sk-big-fg:#000}
+
+/* ---------- основа ---------- */
+/* панель по умолчанию монохромная (фильтр grayscale) — у цветного скина цвета живые */
+§ img:not(.dev-art):not(.color-img){filter:none}
+§ main>*:not(.keep-color){filter:none}
+§ .keep-color h2,§ .keep-color p,§ .keep-color .dev-meta,§ .keep-color .dev-title,§ .keep-color .dev-art-ph{filter:none}
+§ body{font-family:var(--sans);background:var(--sk-body);background-attachment:fixed}
+§ ::selection{background:var(--sk-sel);color:var(--sk-sel-fg)}
+§ a{color:var(--sk-link)}
+§ hr{border-color:var(--line)}
+§ img{border-radius:var(--sk-r-img)}
+/* ---------- боковая панель ---------- */
+§ .side{background:var(--sk-side);border-right:var(--sk-side-border);box-shadow:var(--sk-side-shadow)}
+§ .brand{background:var(--sk-head);border-radius:var(--sk-r-head);box-shadow:var(--sk-head-shadow);padding:8px 10px}
+§ .bname{color:var(--sk-head-fg);font-family:var(--sk-title-font)}
+§ .bsub{color:var(--sk-head-sub)}
+§ .navgrp{color:var(--sk-navgrp)}
+§ .side a.nav{color:var(--sk-nav-fg);border-radius:var(--sk-r)}
+§ .side a.nav:hover{background:var(--sk-nav-hover);color:var(--sk-nav-hover-fg)}
+§ .side a.nav.active{background:var(--sk-nav-on);color:var(--sk-nav-on-fg);box-shadow:var(--sk-nav-on-shadow)}
+§ .srv{background:var(--sk-card2);border:var(--sk-card-border);border-radius:var(--sk-r-card)}
+/* ---------- шапка (телефон) ---------- */
+§ .topbar{background:var(--sk-head);box-shadow:var(--sk-head-shadow)}
+§ .topbar .t{color:var(--sk-head-fg);font-family:var(--sk-title-font)}
+/* ---------- заголовок страницы ---------- */
+§ .eyebrow{color:var(--sk-eyebrow)}
+§ .pagehead h1{font-family:var(--sk-title-font);color:var(--sk-h1);text-shadow:var(--sk-h1-shadow);letter-spacing:var(--sk-h1-ls)}
+/* ---------- карточки ---------- */
+§ .card,§ .stat,§ details.settings-spoiler,§ .rx-toast,§ .rsf-box,§ .npg-toast{background:var(--sk-card);border:var(--sk-card-border);
+  border-radius:var(--sk-r-card);box-shadow:var(--sk-card-shadow)}
+§ .card h2{color:var(--sk-h2);font-family:var(--sk-title-font)}
+§ details.settings-spoiler>summary,§ .settings-link{background:var(--sk-head);color:var(--sk-head-fg);border-radius:var(--sk-r-head)}
+§ .stat-v{color:var(--sk-stat);font-family:var(--sk-stat-font);text-shadow:var(--sk-stat-shadow)}
+§ .tile,§ .search-card{background:var(--sk-card2);border:var(--sk-card-border);border-radius:var(--sk-r-card)}
+§ .tile:hover,§ .search-card:hover{background:var(--sk-nav-hover)}
+/* ---------- поля и кнопки ---------- */
+§ input,§ select,§ textarea{background:var(--sk-input);color:var(--sk-input-fg);border:var(--sk-input-border);border-radius:var(--sk-r);font-family:var(--sans)}
+§ input[type=range]{background:transparent;border:0;accent-color:var(--acc)}
+§ input[type=checkbox],§ input[type=radio]{accent-color:var(--acc)}
+§ button,§ .btn,§ .icon-btn,§ .qhead .qbtn{background:var(--sk-btn);color:var(--sk-btn-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-btn);
+  box-shadow:var(--sk-btn-shadow);text-shadow:var(--sk-btn-ts);font-family:var(--sans)}
+§ button:hover,§ .btn:hover,§ .icon-btn:hover{filter:brightness(1.07);opacity:1}
+§ button:active,§ .btn:active{filter:brightness(.93)}
+§ button.ghost,§ .btn.ghost{background:var(--sk-ghost);color:var(--sk-ghost-fg);border:var(--sk-ghost-border);text-shadow:none}
+§ .seg{border-radius:var(--sk-r-btn)}
+§ .seg button.on,§ .npg-tabs button.on,§ .out-pick button.on{background:var(--sk-on);color:var(--sk-on-fg);border-color:transparent}
+§ .badge{border-radius:var(--sk-r)}
+§ .flash{background:var(--sk-card2);border-radius:var(--sk-r-card);border-left:3px solid var(--acc)}
+/* ---------- таблицы, списки ---------- */
+§ table{background:var(--sk-card2);border-radius:var(--sk-r-card)}
+§ th{background:var(--sk-th);color:var(--sk-th-fg)}
+§ tbody tr:hover td{background:var(--sk-nav-hover)}
+§ .qi.cur,§ .ex-row a:hover{background:var(--sk-sel)}
+§ .qi.cur .qn{color:var(--sk-sel-fg)}
+§ .logs,§ code{background:var(--sk-code);color:var(--sk-code-fg);border-radius:var(--sk-r)}
+§ .bar{background:var(--sk-input);border-radius:var(--sk-r)}
+§ .bar>i,§ .ycol>i{background:var(--sk-meter)}
+/* ---------- плеер ---------- */
+§ .player,§ #lp-bar{background:var(--sk-player);border-top:var(--sk-player-border);box-shadow:var(--sk-player-shadow)}
+§ .np-title{color:var(--sk-np);font-family:var(--sk-np-font);text-shadow:var(--sk-np-shadow)}
+§ .np-art,§ .np-tile,§ .npg-cover,§ .npg-art,§ .dev-art,§ #lp-bar .lp-art{border-radius:var(--sk-r-img)}
+§ .npg-title{font-family:var(--sk-title-font);color:var(--sk-np-big);text-shadow:var(--sk-np-shadow)}
+§ .npg-prog{color:var(--sk-np)}
+§ .npg-b{background:var(--sk-btn);color:var(--sk-btn-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-round);box-shadow:var(--sk-btn-shadow)}
+§ .npg-b.big{background:var(--sk-big);color:var(--sk-big-fg);border:var(--sk-btn-border);border-radius:var(--sk-r-round);box-shadow:var(--sk-btn-shadow)}
+§ .npg-tabs{background:var(--sk-card2);border-radius:var(--sk-r-card) var(--sk-r-card) 0 0}
+§ .npg-panel,§ .qlist,§ .lyr,§ .ab{background:var(--sk-card)}
+§ .ln.on{color:var(--sk-np)}
+§ body.embed{background:var(--sk-body)}
+/* ---------- всплывающие меню: сплошной фон (поверх списка не просвечивает), пункты — строки, а не кнопки ---------- */
+§ .qmenu,§ .npg-sleep-menu{background:var(--bg);border:var(--sk-card-border);border-radius:var(--sk-r-card);
+  box-shadow:0 12px 32px rgba(0,0,0,.45);backdrop-filter:none;-webkit-backdrop-filter:none}
+§ .qmi{background:transparent;color:var(--text);border:0;box-shadow:none;text-shadow:none;border-radius:var(--sk-r);filter:none;clip-path:none}
+§ .qmi:hover,§ .qmi:focus-visible{background:var(--sk-nav-hover);color:var(--sk-nav-hover-fg);filter:none;transform:none}
+§ .qmi small{color:var(--muted)}
+
+§ .card,§ .stat,§ button,§ .btn{clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px))}
+§ button.small,§ .btn.small,§ .player button,§ #lp-bar button{clip-path:none}
+§ .pagehead h1,§ .card h2,§ .bname,§ .side a.nav{text-transform:uppercase}
+§ .pagehead h1{animation:cyglitch 4s steps(1) infinite}
+@keyframes cyglitch{0%,92%,100%{text-shadow:2px 0 0 #ff003c,-2px 0 0 #00f0ff}94%{text-shadow:-4px 0 0 #ff003c,4px 0 0 #00f0ff;transform:translateX(2px)}96%{text-shadow:3px 2px 0 #ff003c,-3px -2px 0 #00f0ff;transform:translateX(-2px)}}

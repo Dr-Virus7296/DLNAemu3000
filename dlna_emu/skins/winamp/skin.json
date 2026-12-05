@@ -1,0 +1,15 @@
+{
+  "name": "Winamp",
+  "description": "Классический Winamp 2.x: металл, LCD, плейлист",
+  "files": [
+    "00-variables.css",
+    "01-base.css",
+    "02-sidebar.css",
+    "03-layout.css",
+    "04-controls.css",
+    "05-data.css",
+    "06-player.css",
+    "07-responsive.css"
+  ],
+  "order": 20
+}

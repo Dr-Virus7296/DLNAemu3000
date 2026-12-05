@@ -1,0 +1,18 @@
+/* Winamp: 01-base */
+/* ---------- основа ---------- */
+§ body{font-size:13px;letter-spacing:0;background:#161622;
+  background-image:linear-gradient(rgba(255,255,255,.018) 1px,transparent 1px);background-size:100% 3px}
+§ ::selection{background:var(--sel);color:#fff}
+§ a{color:#9fb4ff;text-decoration-color:#3a4a8a}
+§ a:hover{color:#fff;text-decoration-color:#fff}
+§ ::-webkit-scrollbar{width:14px;height:14px}
+§ ::-webkit-scrollbar-track{background:#000;border-left:1px solid #1d1d2c}
+§ ::-webkit-scrollbar-thumb{background:var(--chrome);border:1px solid;border-color:#9a9ab8 #14141f #14141f #9a9ab8;border-radius:0}
+§ ::-webkit-scrollbar-thumb:hover{filter:brightness(1.2)}
+§ ::-webkit-scrollbar-corner{background:#000}
+§ *{scrollbar-color:#6a6a88 #000}
+§ img:not(.dev-art):not(.color-img){filter:none}
+§ main>*:not(.keep-color){filter:none}
+§ .keep-color h2,§ .keep-color p,§ .keep-color .dev-meta,§ .keep-color .dev-title,§ .keep-color .dev-art-ph{filter:none}
+§ img{border-radius:0}
+§ hr{border-top:1px solid #0b0b14;border-bottom:1px solid #4a4a68}
