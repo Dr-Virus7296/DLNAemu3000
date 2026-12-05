@@ -1889,6 +1889,8 @@ def _search_play(form: dict) -> dict:
             except Exception:                                 # noqa: BLE001
                 log.debug("search/play: remember list", exc_info=True)
             res = _play_on_receiver(mgr, root, r[3] or title, r[4], i, allow_upnp=True)
+            if res.get("ok"):
+                _set_web_ctx(mgr, site, root, "")      # «Далее»: следующие треки — из этой же папки, через меню ресивера
             return {**res, "title": r[3] or title}
         fp = _first_playable(tree, r[1])
         if fp is None:
@@ -1937,6 +1939,9 @@ def _play_net_track(key: str) -> dict:
             if ctx.get("service") == svc_ and ctx.get("parent"):
                 parent_ids = [ctx["parent"]]
                 via = ctx.get("via") or ""
+            saved_ = _SAVED_ROOT.get(svc_)
+            if saved_ and saved_ not in parent_ids:
+                parent_ids.append(saved_)          # одиночные треки из поиска лежат в «🔍 Мои поиски»
     else:
         parent, _, _name = body.rpartition("/")
         parent_ids = [f"files:{_q(parent, safe='')}", "files"]   # «files» — если это корень единственной папки
@@ -1956,6 +1961,8 @@ def _play_net_track(key: str) -> dict:
             row = next(((i, r) for i, r in enumerate(rows) if r[1] == track_cid), None)
             if row is not None:
                 parent_id = pid_
+                if kind == "svc" and pid_ == _SAVED_ROOT.get(svc_):
+                    via = ""                       # «Мои поиски» — корневая папка, обходной путь не нужен
                 break
         if row is None and kind == "svc":
             # папки нет или трек из неё уже убран — пробуем просто отдать ресиверу ссылку на поток
@@ -1969,7 +1976,7 @@ def _play_net_track(key: str) -> dict:
         res: dict = {"ok": False}
         menu_first = bool(via) and idx is not None      # папка из веб-поиска: как при ▶ — через меню, чтобы дальше шёл список
         if (url.startswith("http") and not menu_first
-                and time.time() >= getattr(mgr, "_upnp_skip_until", 0)):
+                and (idx is None or time.time() >= getattr(mgr, "_upnp_skip_until", 0))):
             _pause_current(mgr)
             try:
                 res = mgr.play_url(url, title=title)
@@ -1979,7 +1986,11 @@ def _play_net_track(key: str) -> dict:
             if not res.get("ok"):
                 mgr._upnp_skip_until = time.time() + 600
         if not res.get("ok") and idx is None:
-            return {"ok": False, "error": res.get("error") or "ресивер не принял ссылку", "title": title}
+            # папку трека в каталоге не нашли, а напрямую (UPnP) ресивер ссылку не берёт
+            why = res.get("error") or "ресивер не принял ссылку"
+            log.warning("queue/play: нет папки в каталоге, UPnP не помог: %s", why)
+            return {"ok": False, "error": f"{why} — папка трека в каталоге не найдена, запустите его из поиска или каталога заново",
+                    "title": title}
         if not res.get("ok"):
             chain = _trail_chain(tree, parent_id, via)
             if not chain:
