@@ -1,0 +1,29 @@
+{
+  "name": "Зима",
+  "description": "Зима: морозно-голубой и белый, иней, падающий снег на фоне",
+  "preview": "#2b7de9",
+  "order": 300,
+  "theme": {
+    "light": true,
+    "radius": 1.0,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#eaf4ff",
+      "nav": "#ffffff",
+      "card": "#ffffff",
+      "card2": "#f3f9ff",
+      "stroke": "#c7ddf5",
+      "text": "#1b2b45",
+      "dim": "#5d7392",
+      "accent": "#2b7de9",
+      "accentDark": "#f3f9ff",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#cfe6ff",
+        "#eaf4ff",
+        "#ffffff"
+      ]
+    }
+  }
+}

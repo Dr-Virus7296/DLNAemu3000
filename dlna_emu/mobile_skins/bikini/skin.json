@@ -1,0 +1,37 @@
+{
+  "name": "Губка Боб",
+  "description": "Подводный мир в духе Губки Боба: морская синева, на фоне песчаное дно, водоросли, кораллы, рыбки и поднимающиеся пузыри; жёлтые «губчатые» карточки, коричневые кнопки, красный акцент",
+  "preview": "#fff36b",
+  "order": 170,
+  "theme": {
+    "light": true,
+    "radius": 1.5,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#8fd8ff",
+      "nav": "#8d5524",
+      "card": "#fff36b",
+      "card2": "#fff9b8",
+      "stroke": "#8d6e3f",
+      "text": "#3e2a10",
+      "dim": "#6d4c2a",
+      "accent": "#e53935",
+      "accentDark": "#ffd54f",
+      "onAccent": "#ffffff",
+      "hi": "#ffffff",
+      "lo": "#5d3615",
+      "chrome": [
+        "#a0662e",
+        "#8d5524",
+        "#74431b"
+      ],
+      "onChrome": "#ffffff",
+      "bgGradient": [
+        "#b3e8ff",
+        "#6fd0ff",
+        "#3aa8ea"
+      ]
+    }
+  }
+}

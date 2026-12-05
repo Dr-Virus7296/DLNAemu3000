@@ -1,0 +1,24 @@
+{
+  "name": "Стандартный",
+  "description": "Тёмное оформление приложения по умолчанию",
+  "preview": "#f2f2f2",
+  "theme": {
+    "colors": {
+      "bg": "#141414",
+      "nav": "#1a1a1a",
+      "card": "#212121",
+      "card2": "#2a2a2a",
+      "stroke": "#383838",
+      "text": "#f3f3f3",
+      "dim": "#9b9b9b",
+      "accent": "#f2f2f2",
+      "accentDark": "#3a3a3a",
+      "onAccent": "#0a0a0a"
+    },
+    "radius": 1,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": false
+  },
+  "order": 10
+}

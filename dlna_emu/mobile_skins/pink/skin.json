@@ -1,0 +1,29 @@
+{
+  "name": "Розовый",
+  "description": "Всё в розовом: от нежно-пудрового до яркой фуксии, мягкие скругления",
+  "preview": "#e6007e",
+  "order": 310,
+  "theme": {
+    "light": true,
+    "radius": 1.29,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#ffe8f2",
+      "nav": "#ffffff",
+      "card": "#ffffff",
+      "card2": "#fff0f6",
+      "stroke": "#ffc2dc",
+      "text": "#4a1030",
+      "dim": "#a05a7f",
+      "accent": "#e6007e",
+      "accentDark": "#fff0f6",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#ffe0ef",
+        "#ffc9e2",
+        "#ffb3d6"
+      ]
+    }
+  }
+}

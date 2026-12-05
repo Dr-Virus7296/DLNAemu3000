@@ -1,0 +1,40 @@
+{
+  "name": "Windows XP",
+  "description": "В стиле Windows XP «Luna»: синие заголовки окон, зелёная кнопка «Пуск», бежевые окна, Tahoma",
+  "preview": "#316ac5",
+  "order": 50,
+  "theme": {
+    "light": true,
+    "radius": 0.45,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": false,
+    "colors": {
+      "bg": "#ece9d8",
+      "nav": "#245edb",
+      "card": "#ffffff",
+      "card2": "#f4f2e8",
+      "stroke": "#7f9db9",
+      "text": "#000000",
+      "dim": "#4f4f4f",
+      "accent": "#316ac5",
+      "accentDark": "#c9d9f5",
+      "onAccent": "#ffffff",
+      "hi": "#ffffff",
+      "lo": "#8a8a7a",
+      "chrome": [
+        "#3d8bf5",
+        "#2a6fe6",
+        "#245edb",
+        "#1d4fbf",
+        "#1941a5"
+      ],
+      "onChrome": "#ffffff",
+      "bgGradient": [
+        "#dfe8f7",
+        "#ece9d8",
+        "#ece9d8"
+      ]
+    }
+  }
+}

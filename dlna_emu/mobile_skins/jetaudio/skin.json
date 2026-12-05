@@ -1,0 +1,41 @@
+{
+  "name": "jetAudio",
+  "description": "В стиле jetAudio: тёмный металл, серебристые клавиши, голубой LCD-дисплей",
+  "preview": "#45c8ff",
+  "order": 40,
+  "theme": {
+    "radius": 0.45,
+    "bevel": true,
+    "lcdTitles": true,
+    "glow": true,
+    "colors": {
+      "bg": "#0d1119",
+      "nav": "#1a2130",
+      "card": "#1c2230",
+      "card2": "#262e40",
+      "stroke": "#4a5568",
+      "text": "#e3e9f3",
+      "dim": "#8e9ab0",
+      "accent": "#45c8ff",
+      "accentDark": "#123a52",
+      "onAccent": "#001827",
+      "lcd": "#5ad7ff",
+      "lcdDim": "#3a9cc4",
+      "lcdBg": "#02131c",
+      "hi": "#c9d0da",
+      "lo": "#05070b",
+      "chrome": [
+        "#eef1f5",
+        "#c4cad3",
+        "#9aa2ae",
+        "#b7bec8"
+      ],
+      "onChrome": "#111821",
+      "bgGradient": [
+        "#1d263a",
+        "#10141e",
+        "#07090e"
+      ]
+    }
+  }
+}

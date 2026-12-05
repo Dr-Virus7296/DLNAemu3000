@@ -1,0 +1,29 @@
+{
+  "name": "Неоморфизм",
+  "description": "Мягкий пластик: кнопки и карточки «выдавлены» из фона мягкими светлыми и тёмными тенями",
+  "preview": "#6d5dfc",
+  "order": 90,
+  "theme": {
+    "light": true,
+    "radius": 1.4,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#e0e5ec",
+      "nav": "#e6eaf0",
+      "card": "#e8ecf2",
+      "card2": "#d6dce5",
+      "stroke": "#c8d0db",
+      "text": "#3d4a5c",
+      "dim": "#7b8798",
+      "accent": "#6d5dfc",
+      "accentDark": "#d9d4ff",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#e9edf3",
+        "#e0e5ec",
+        "#d7dde6"
+      ]
+    }
+  }
+}

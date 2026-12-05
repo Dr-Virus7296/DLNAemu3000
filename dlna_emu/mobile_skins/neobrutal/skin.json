@@ -1,0 +1,32 @@
+{
+  "name": "Необрутализм",
+  "description": "Дерзкий плоский дизайн: толстые чёрные рамки, жёсткие тени, кричащие цвета, жирный шрифт",
+  "preview": "#ff5ca8",
+  "order": 100,
+  "theme": {
+    "light": true,
+    "radius": 0.3,
+    "bevel": true,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#fff4d6",
+      "nav": "#ffde59",
+      "card": "#ffffff",
+      "card2": "#7cf5c8",
+      "stroke": "#000000",
+      "text": "#000000",
+      "dim": "#3a3a3a",
+      "accent": "#ff5ca8",
+      "accentDark": "#ffde59",
+      "onAccent": "#000000",
+      "hi": "#000000",
+      "lo": "#000000",
+      "chrome": [
+        "#2f5bff",
+        "#2f5bff"
+      ],
+      "onChrome": "#ffffff"
+    }
+  }
+}

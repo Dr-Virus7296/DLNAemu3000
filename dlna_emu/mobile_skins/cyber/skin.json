@@ -1,0 +1,39 @@
+{
+  "name": "Киберпанк",
+  "description": "Кислотно-жёлтый, неоновый голубой и алый на тёмном: срезанные углы, «глитч» заголовков, табло терминала",
+  "preview": "#fcee0a",
+  "order": 140,
+  "theme": {
+    "radius": 0,
+    "bevel": false,
+    "lcdTitles": true,
+    "glow": true,
+    "uppercase": true,
+    "colors": {
+      "bg": "#0a0a0f",
+      "nav": "#08080c",
+      "card": "#12121a",
+      "card2": "#1b1b26",
+      "stroke": "#fcee0a",
+      "text": "#e8f6ff",
+      "dim": "#7f93a3",
+      "accent": "#fcee0a",
+      "accentDark": "#3a1020",
+      "onAccent": "#000000",
+      "lcd": "#00f0ff",
+      "lcdDim": "#ff003c",
+      "lcdBg": "#050508",
+      "hi": "#fcee0a",
+      "lo": "#ff003c",
+      "groove": [
+        "#fcee0a",
+        "#0a0a0f"
+      ],
+      "bgGradient": [
+        "#0a0a0f",
+        "#120a14",
+        "#1f0712"
+      ]
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "Осень",
+  "description": "Осень: тёплый вечер, кленовые оранжевый, бордовый и золото на тёмном шоколаде",
+  "preview": "#e67e22",
+  "order": 290,
+  "theme": {
+    "light": false,
+    "radius": 0.71,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#24150d",
+      "nav": "#36211a",
+      "card": "#36211a",
+      "card2": "#2c1a12",
+      "stroke": "#5a3524",
+      "text": "#f7e6d3",
+      "dim": "#c9a68a",
+      "accent": "#e67e22",
+      "accentDark": "#3d2215",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#4a2a18",
+        "#2e1a10",
+        "#1c0f08"
+      ]
+    }
+  }
+}

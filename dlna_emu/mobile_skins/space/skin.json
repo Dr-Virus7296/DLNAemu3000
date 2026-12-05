@@ -1,0 +1,28 @@
+{
+  "name": "Космос",
+  "description": "Глубокий космос: мерцающие звёзды, звездопад и пролетающие кометы, туманности, холодный голубой и фиолетовый свет",
+  "preview": "#7c8cff",
+  "order": 260,
+  "theme": {
+    "radius": 1.0,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#05061a",
+      "nav": "#0b0f2c",
+      "card": "#cc0e1230",
+      "card2": "#141a44",
+      "stroke": "#3c4590",
+      "text": "#e8ecff",
+      "dim": "#8f98c8",
+      "accent": "#7c8cff",
+      "accentDark": "#262b6c",
+      "onAccent": "#05061a",
+      "bgGradient": [
+        "#1c1250",
+        "#0b1030",
+        "#000000"
+      ]
+    }
+  }
+}

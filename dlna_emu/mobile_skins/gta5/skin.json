@@ -1,0 +1,30 @@
+{
+  "name": "GTA V",
+  "description": "В стиле GTA V (Лос-Сантос, 2013): тёмные полупрозрачные меню поверх солнечного заката, белый текст, синее выделение, зелёные «деньги»",
+  "preview": "#2d6eb5",
+  "order": 220,
+  "theme": {
+    "radius": 0,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#101318",
+      "nav": "#d9000000",
+      "card": "#b8000000",
+      "card2": "#99141820",
+      "stroke": "#33ffffff",
+      "text": "#ffffff",
+      "dim": "#b8bec7",
+      "accent": "#2d6eb5",
+      "accentDark": "#1f4c7e",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#f2a65a",
+        "#d9644a",
+        "#6a3a6e",
+        "#1b1e3a"
+      ]
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "GTA VI",
+  "description": "В стиле GTA VI (современный Вайс-Сити): сочный закат — розовый, оранжевый и фиолетовый, глянец, современные формы",
+  "preview": "#ff4f8b",
+  "order": 230,
+  "theme": {
+    "radius": 1.2,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#1a0c2e",
+      "nav": "#e6140624",
+      "card": "#b81a0a2e",
+      "card2": "#cc2a1046",
+      "stroke": "#66ff78aa",
+      "text": "#fff4f8",
+      "dim": "#e0b8d6",
+      "accent": "#ff4f8b",
+      "accentDark": "#5a1a6e",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#ff9a4a",
+        "#ff4f8b",
+        "#a23cff",
+        "#1a0c2e"
+      ]
+    }
+  }
+}

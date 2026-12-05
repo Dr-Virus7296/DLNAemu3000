@@ -1,0 +1,42 @@
+{
+  "name": "Назад в будущее",
+  "description": "В духе «Назад в будущее»: ночь 80-х, неоновая сетка, огненно-оранжевые заголовки, нержавеющая сталь и табло «временных цепей»",
+  "preview": "#ff7a00",
+  "order": 160,
+  "theme": {
+    "radius": 0.3,
+    "bevel": true,
+    "lcdTitles": true,
+    "glow": true,
+    "uppercase": true,
+    "colors": {
+      "bg": "#0b0612",
+      "nav": "#17181d",
+      "card": "#17181d",
+      "card2": "#22242b",
+      "stroke": "#6b7079",
+      "text": "#f2f2f2",
+      "dim": "#a0a4ad",
+      "accent": "#ff7a00",
+      "accentDark": "#3d1d00",
+      "onAccent": "#000000",
+      "lcd": "#39ff14",
+      "lcdDim": "#ffb000",
+      "lcdBg": "#050505",
+      "hi": "#c4c8cf",
+      "lo": "#000000",
+      "chrome": [
+        "#d5d8de",
+        "#9aa0aa",
+        "#6b717b",
+        "#8c929c"
+      ],
+      "onChrome": "#111111",
+      "bgGradient": [
+        "#2a0f45",
+        "#120820",
+        "#000000"
+      ]
+    }
+  }
+}

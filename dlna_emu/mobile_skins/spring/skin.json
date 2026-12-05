@@ -1,0 +1,29 @@
+{
+  "name": "Весна",
+  "description": "Весна: свежая зелень, цветущая сакура, нежные пастельные тона",
+  "preview": "#43a047",
+  "order": 270,
+  "theme": {
+    "light": true,
+    "radius": 1.29,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#f3fbef",
+      "nav": "#ffffff",
+      "card": "#ffffff",
+      "card2": "#eef8ea",
+      "stroke": "#cfe8c5",
+      "text": "#24402a",
+      "dim": "#6a8a6f",
+      "accent": "#43a047",
+      "accentDark": "#eef8ea",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#fde8ef",
+        "#f3fbef",
+        "#e1f3d8"
+      ]
+    }
+  }
+}

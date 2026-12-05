@@ -1,0 +1,29 @@
+{
+  "name": "GTA Vice City",
+  "description": "В стиле Vice City (Майами, 1986): закат над океаном, неоново-розовый и бирюзовый, белый курсив",
+  "preview": "#ff3ea5",
+  "order": 190,
+  "theme": {
+    "radius": 0.7,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#1b0f3a",
+      "nav": "#140a2e",
+      "card": "#2a1050",
+      "card2": "#3a1866",
+      "stroke": "#ff3ea5",
+      "text": "#ffffff",
+      "dim": "#c9b3ff",
+      "accent": "#ff3ea5",
+      "accentDark": "#0a5a6e",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#1b0f3a",
+        "#5a1a8a",
+        "#ff3ea5",
+        "#0a7a9a"
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "GTA San Andreas",
+  "description": "В стиле San Andreas (Лос-Сантос, 1992): «зелёный район», тёплый закат над пустыней, золото и чёрный",
+  "preview": "#3fae49",
+  "order": 200,
+  "theme": {
+    "radius": 0.2,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#14170f",
+      "nav": "#101309",
+      "card": "#1e2316",
+      "card2": "#28301d",
+      "stroke": "#3d4a2a",
+      "text": "#f1ead6",
+      "dim": "#a6a184",
+      "accent": "#3fae49",
+      "accentDark": "#1d3a1f",
+      "onAccent": "#000000",
+      "groove": [
+        "#e8b84a",
+        "#14170f"
+      ],
+      "bgGradient": [
+        "#2a2414",
+        "#14170f",
+        "#0e100a"
+      ]
+    }
+  }
+}

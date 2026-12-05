@@ -1,0 +1,32 @@
+{
+  "name": "Неон",
+  "description": "Неоновые вывески в ночи: розовое и голубое свечение на чёрном",
+  "preview": "#ff2bd6",
+  "order": 120,
+  "theme": {
+    "radius": 0.9,
+    "bevel": false,
+    "lcdTitles": true,
+    "glow": true,
+    "colors": {
+      "bg": "#06050b",
+      "nav": "#0b0a14",
+      "card": "#0f0d19",
+      "card2": "#171430",
+      "stroke": "#00b8c8",
+      "text": "#f3ecff",
+      "dim": "#9a8fc0",
+      "accent": "#ff2bd6",
+      "accentDark": "#3a0a33",
+      "onAccent": "#12000e",
+      "lcd": "#00f0ff",
+      "lcdDim": "#ff7ae6",
+      "lcdBg": "#05040a",
+      "bgGradient": [
+        "#1d0a2a",
+        "#08060f",
+        "#04121a"
+      ]
+    }
+  }
+}

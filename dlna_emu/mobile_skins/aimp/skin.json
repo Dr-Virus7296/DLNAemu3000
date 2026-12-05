@@ -1,0 +1,23 @@
+{
+  "name": "AIMP",
+  "description": "В стиле плеера AIMP: графитовый, оранжевый акцент, строгие плоские формы",
+  "preview": "#ff8a00",
+  "order": 30,
+  "theme": {
+    "radius": 0.3,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#1c1d20",
+      "nav": "#17181a",
+      "card": "#26272b",
+      "card2": "#303136",
+      "stroke": "#3a3b40",
+      "text": "#ececec",
+      "dim": "#9a9a9f",
+      "accent": "#ff8a00",
+      "accentDark": "#4a2c08",
+      "onAccent": "#1a1000"
+    }
+  }
+}

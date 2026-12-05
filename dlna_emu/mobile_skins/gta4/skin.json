@@ -1,0 +1,29 @@
+{
+  "name": "GTA IV",
+  "description": "В стиле GTA IV (Либерти-Сити, 2008): серый город, приглушённые холодные тона, зерно плёнки, сдержанная типографика",
+  "preview": "#9fb8cc",
+  "order": 210,
+  "theme": {
+    "radius": 0.15,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#1a1c1f",
+      "nav": "#16181b",
+      "card": "#24272b",
+      "card2": "#2e3236",
+      "stroke": "#3c4046",
+      "text": "#e6e6e6",
+      "dim": "#9aa0a6",
+      "accent": "#9fb8cc",
+      "accentDark": "#2f3a44",
+      "onAccent": "#0f1418",
+      "bgGradient": [
+        "#2a2d31",
+        "#1a1c1f",
+        "#141619"
+      ]
+    }
+  }
+}

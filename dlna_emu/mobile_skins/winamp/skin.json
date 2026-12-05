@@ -1,0 +1,46 @@
+{
+  "name": "Winamp",
+  "description": "Классический Winamp 2.x: металл, зелёный LCD, плейлист — как скин Winamp в веб-панели",
+  "preview": "#00e000",
+  "theme": {
+    "colors": {
+      "bg": "#161622",
+      "nav": "#2b2b3f",
+      "card": "#2b2b3f",
+      "card2": "#3a3a56",
+      "stroke": "#5d5d80",
+      "text": "#d2d6f0",
+      "dim": "#8a8fb8",
+      "accent": "#00e000",
+      "accentDark": "#0000c6",
+      "onAccent": "#000000",
+      "lcd": "#00e000",
+      "lcdDim": "#1fa01f",
+      "lcdBg": "#000000",
+      "hi": "#a2a2c0",
+      "lo": "#14141f",
+      "chrome": [
+        "#80809f",
+        "#6a6a88",
+        "#5a5a76",
+        "#46465e",
+        "#5d5d7a"
+      ],
+      "onChrome": "#ffffff",
+      "groove": [
+        "#8c8cb6",
+        "#14141f"
+      ]
+    },
+    "radius": 0,
+    "bevel": true,
+    "lcdTitles": true,
+    "glow": true,
+    "uppercase": true,
+    "fonts": {
+      "sans": "sans-serif",
+      "mono": "monospace"
+    }
+  },
+  "order": 20
+}

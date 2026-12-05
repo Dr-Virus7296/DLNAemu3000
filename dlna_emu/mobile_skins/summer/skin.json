@@ -1,0 +1,29 @@
+{
+  "name": "Лето",
+  "description": "Лето: солнце, песок и море — тёплые жёлтые и коралловые, бирюзовые акценты",
+  "preview": "#ff7a1a",
+  "order": 280,
+  "theme": {
+    "light": true,
+    "radius": 1.14,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#fff6dc",
+      "nav": "#ffffff",
+      "card": "#ffffff",
+      "card2": "#fff1c9",
+      "stroke": "#f3d79a",
+      "text": "#3b2a14",
+      "dim": "#8a6d3b",
+      "accent": "#ff7a1a",
+      "accentDark": "#fff1c9",
+      "onAccent": "#ffffff",
+      "bgGradient": [
+        "#fff6dc",
+        "#ffe7b3",
+        "#9be7f2"
+      ]
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "name": "Пиксель-арт Y2K",
+  "description": "Пиксели и 2000-е: голографический хром, пиксельные рамки и шрифт, звёздочки-блёстки, сиреневый и розовый",
+  "preview": "#ff3fb4",
+  "order": 110,
+  "theme": {
+    "light": true,
+    "radius": 0,
+    "bevel": true,
+    "lcdTitles": true,
+    "glow": false,
+    "uppercase": true,
+    "fonts": {
+      "sans": "monospace",
+      "mono": "monospace"
+    },
+    "colors": {
+      "bg": "#efe3ff",
+      "nav": "#e9d9ff",
+      "card": "#ffffff",
+      "card2": "#f6efff",
+      "stroke": "#2b0f4c",
+      "text": "#2b0f4c",
+      "dim": "#7a5aa6",
+      "accent": "#ff3fb4",
+      "accentDark": "#ffd6f6",
+      "onAccent": "#ffffff",
+      "lcd": "#ff3fb4",
+      "lcdDim": "#6a2bd9",
+      "lcdBg": "#fff6fd",
+      "hi": "#ffffff",
+      "lo": "#2b0f4c",
+      "chrome": [
+        "#ffffff",
+        "#e3d6ff",
+        "#b9a0ff",
+        "#e7deff"
+      ],
+      "onChrome": "#2b0f4c",
+      "groove": [
+        "#ff9ee5",
+        "#8ff0ff"
+      ],
+      "bgGradient": [
+        "#ffd6f6",
+        "#d9d2ff",
+        "#c2fff4"
+      ]
+    }
+  }
+}

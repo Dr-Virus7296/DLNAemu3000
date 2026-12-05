@@ -1,0 +1,39 @@
+{
+  "name": "Синтвейв",
+  "description": "Ретрофутуризм 80-х: закатное солнце, неоновая сетка до горизонта, розово-бирюзовые градиенты",
+  "preview": "#ff6ad5",
+  "order": 130,
+  "theme": {
+    "radius": 0.7,
+    "bevel": false,
+    "lcdTitles": true,
+    "glow": true,
+    "colors": {
+      "bg": "#1a0638",
+      "nav": "#14042c",
+      "card": "#2a0b4f",
+      "card2": "#3a1266",
+      "stroke": "#ff6ad5",
+      "text": "#fbeaff",
+      "dim": "#c9a5ea",
+      "accent": "#ff6ad5",
+      "accentDark": "#4b1f7a",
+      "onAccent": "#1a0030",
+      "lcd": "#26f7fd",
+      "lcdDim": "#ffd36a",
+      "lcdBg": "#0d0220",
+      "chrome": [
+        "#ff8ae0",
+        "#ff6ad5",
+        "#c774e8",
+        "#7a3fd0"
+      ],
+      "onChrome": "#1a0030",
+      "bgGradient": [
+        "#12002b",
+        "#3a0a5e",
+        "#8a1f7a"
+      ]
+    }
+  }
+}

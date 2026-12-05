@@ -1,0 +1,43 @@
+{
+  "name": "Матрица",
+  "description": "Зелёный код на чёрном: моноширинный шрифт, свечение, строки терминала; на фоне — анимированный дождь из цифр",
+  "preview": "#00ff41",
+  "order": 150,
+  "theme": {
+    "radius": 0,
+    "bevel": false,
+    "lcdTitles": true,
+    "glow": true,
+    "uppercase": true,
+    "fonts": {
+      "sans": "monospace",
+      "mono": "monospace"
+    },
+    "colors": {
+      "bg": "#000000",
+      "nav": "#020a03",
+      "card": "#031006",
+      "card2": "#062008",
+      "stroke": "#0f5f1f",
+      "text": "#00ff41",
+      "dim": "#00a82b",
+      "accent": "#00ff41",
+      "accentDark": "#003b10",
+      "onAccent": "#000000",
+      "lcd": "#00ff41",
+      "lcdDim": "#00a82b",
+      "lcdBg": "#000000",
+      "hi": "#0f5f1f",
+      "lo": "#000000",
+      "groove": [
+        "#0b5f1f",
+        "#000000"
+      ],
+      "bgGradient": [
+        "#021a08",
+        "#000000",
+        "#000000"
+      ]
+    }
+  }
+}

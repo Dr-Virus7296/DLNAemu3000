@@ -1,0 +1,38 @@
+{
+  "name": "Windows Vista",
+  "description": "В стиле Windows Vista «Aero»: тёмное стекло, глянцевые кнопки, бирюзовое свечение",
+  "preview": "#4cc2ff",
+  "order": 60,
+  "theme": {
+    "radius": 0.6,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#07121a",
+      "nav": "#0e2230",
+      "card": "#13283a",
+      "card2": "#1b3a50",
+      "stroke": "#3c6b85",
+      "text": "#eaf6ff",
+      "dim": "#9fb9c9",
+      "accent": "#4cc2ff",
+      "accentDark": "#12455e",
+      "onAccent": "#001522",
+      "hi": "#8fb9cf",
+      "lo": "#02070a",
+      "chrome": [
+        "#7ea2b6",
+        "#4c6e82",
+        "#24414f",
+        "#183242",
+        "#2c5568"
+      ],
+      "onChrome": "#ffffff",
+      "bgGradient": [
+        "#14435c",
+        "#0a2230",
+        "#020608"
+      ]
+    }
+  }
+}

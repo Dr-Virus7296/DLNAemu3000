@@ -1,0 +1,42 @@
+{
+  "name": "Рок и металл",
+  "description": "Чёрный, кроваво-красный и хром: тяжёлые заголовки, стальные надписи, концертное зарево",
+  "preview": "#e01010",
+  "order": 250,
+  "theme": {
+    "radius": 0,
+    "bevel": true,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#070707",
+      "nav": "#101010",
+      "card": "#141414",
+      "card2": "#1e1e1e",
+      "stroke": "#5a1010",
+      "text": "#eeeeee",
+      "dim": "#9a9a9a",
+      "accent": "#e01010",
+      "accentDark": "#4a0000",
+      "onAccent": "#ffffff",
+      "hi": "#6a6a6a",
+      "lo": "#000000",
+      "chrome": [
+        "#e6e6e6",
+        "#9c9c9c",
+        "#4a4a4a",
+        "#7a7a7a"
+      ],
+      "onChrome": "#0a0a0a",
+      "groove": [
+        "#8a0000",
+        "#070707"
+      ],
+      "bgGradient": [
+        "#2a0000",
+        "#0c0505",
+        "#050505"
+      ]
+    }
+  }
+}

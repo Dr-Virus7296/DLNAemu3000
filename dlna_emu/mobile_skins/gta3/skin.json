@@ -1,0 +1,33 @@
+{
+  "name": "GTA III",
+  "description": "В стиле GTA III (Либерти-Сити, 2001): мрачный бетон и ночь, белые жирные надписи с чёрной обводкой, такси-жёлтый",
+  "preview": "#f5c518",
+  "order": 180,
+  "theme": {
+    "radius": 0.15,
+    "bevel": false,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#121212",
+      "nav": "#0e0e0e",
+      "card": "#1c1c1c",
+      "card2": "#262626",
+      "stroke": "#3a3a3a",
+      "text": "#f2f2f2",
+      "dim": "#9a9a9a",
+      "accent": "#f5c518",
+      "accentDark": "#3a300a",
+      "onAccent": "#000000",
+      "groove": [
+        "#f5c518",
+        "#121212"
+      ],
+      "bgGradient": [
+        "#2a2a2a",
+        "#141414",
+        "#0a0a0a"
+      ]
+    }
+  }
+}

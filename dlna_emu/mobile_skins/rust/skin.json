@@ -1,0 +1,42 @@
+{
+  "name": "Ржавчина и металл",
+  "description": "Индустриальный стиль: ржавые подтёки, клёпаные стальные пластины, шлифованный металл, оранжево-коричневая окалина",
+  "preview": "#d2691e",
+  "order": 240,
+  "theme": {
+    "radius": 0.15,
+    "bevel": true,
+    "lcdTitles": false,
+    "uppercase": true,
+    "colors": {
+      "bg": "#1b1511",
+      "nav": "#2b2420",
+      "card": "#2c2724",
+      "card2": "#3a3430",
+      "stroke": "#5a4a3e",
+      "text": "#ece4da",
+      "dim": "#a39383",
+      "accent": "#d2691e",
+      "accentDark": "#5e270a",
+      "onAccent": "#140800",
+      "hi": "#8f8a84",
+      "lo": "#0f0b08",
+      "chrome": [
+        "#b4b0aa",
+        "#8a857e",
+        "#5c5650",
+        "#77716a"
+      ],
+      "onChrome": "#1a1410",
+      "groove": [
+        "#7a2f05",
+        "#2b2420"
+      ],
+      "bgGradient": [
+        "#3a2014",
+        "#1f1712",
+        "#120d0a"
+      ]
+    }
+  }
+}

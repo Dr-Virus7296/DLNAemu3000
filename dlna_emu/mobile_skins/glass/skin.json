@@ -1,0 +1,29 @@
+{
+  "name": "Глассморфизм",
+  "description": "Матовое стекло: полупрозрачные размытые панели поверх мягких приглушённых цветовых пятен",
+  "preview": "#9a8cc4",
+  "order": 80,
+  "theme": {
+    "radius": 1.4,
+    "bevel": false,
+    "lcdTitles": false,
+    "colors": {
+      "bg": "#3a4566",
+      "nav": "#33ffffff",
+      "card": "#29ffffff",
+      "card2": "#38ffffff",
+      "stroke": "#59ffffff",
+      "text": "#f4f5fa",
+      "dim": "#c9cddc",
+      "accent": "#ffffff",
+      "accentDark": "#4dffffff",
+      "onAccent": "#33405e",
+      "bgGradient": [
+        "#8a7a9e",
+        "#5d6a8e",
+        "#46557a",
+        "#5f8290"
+      ]
+    }
+  }
+}
