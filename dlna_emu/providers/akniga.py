@@ -17,9 +17,6 @@ class AknigaProvider(ServiceProvider):
     def children(self, object_id: str) -> List[str]:
         if object_id == AKNIGA:
             items = []
-            n_cur = self.t.current_playlist_count("akniga")
-            if n_cur:
-                items.append(self.t._container("akniga:current", AKNIGA, "* Текущий плейлист", n_cur))
             items.extend([
                 self.t._container(AK_SAVED, AKNIGA, "🔍 Мои книги",
                                 len(self.t.ak_saved_books())),

@@ -21,9 +21,6 @@ class KionProvider(ServiceProvider):
             except Exception:
                 n_sec = 0
             items = []
-            n_cur = self.t.current_playlist_count("kion")
-            if n_cur:
-                items.append(self.t._container("kion:current", KION, "* Текущий плейлист", n_cur))
             items.extend([
                 self.t._container(KION_COLLECTION, KION, "Коллекция", 2),
                 self.t._container(KION_ACTUAL, KION, "Актуально сейчас", 1),

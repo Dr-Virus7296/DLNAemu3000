@@ -16,9 +16,6 @@ class ZvukProvider(ServiceProvider):
     def children(self, object_id: str) -> List[str]:
         if object_id == ZVUK:
             items = []
-            n_cur = self.t.current_playlist_count("zvuk")
-            if n_cur:
-                items.append(self.t._container("zvuk:current", ZVUK, "* Текущий плейлист", n_cur))
             try:
                 n_genres = len(self.t.zvuk.list_genres())
             except Exception:

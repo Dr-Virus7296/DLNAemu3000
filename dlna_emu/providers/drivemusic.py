@@ -17,9 +17,6 @@ class DriveMusicProvider(ServiceProvider):
         if object_id == DRIVEMUSIC:
             groups = self.t.drivemusic.list_playlist_groups(fetch=False)
             items = []
-            n_cur = self.t.current_playlist_count("drivemusic")
-            if n_cur:
-                items.append(self.t._container("drivemusic:current", DRIVEMUSIC, "* Текущий плейлист", n_cur))
             items.extend([
                 self.t._container(DM_SAVED, DRIVEMUSIC, "🔍 Мои поиски",
                                 len(self.t.dm_saved_searches())),

@@ -24,9 +24,6 @@ class YandexProvider(ServiceProvider):
             except Exception:
                 n_sec = 0
             items = []
-            n_cur = self.t.current_playlist_count("yandex")
-            if n_cur:
-                items.append(self.t._container("yandex:current", YANDEX, "* Текущий плейлист", n_cur))
             items.extend([
                 self.t._container(YA_COLLECTION, YANDEX, "Коллекция", 2),
                 self.t._container(f"{YA_LP_PAGE_PREFIX}foryou", YANDEX, "Для вас", 1),

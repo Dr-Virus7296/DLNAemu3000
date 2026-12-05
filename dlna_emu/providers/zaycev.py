@@ -3,7 +3,7 @@
 Структура (всё подгружается с сайта по требованию, как каталоги Яндекс.Музыки):
 
   Zaycev.net
-  ├─ * Текущий плейлист        — возобновляемый (как у остальных стримингов)
+  ├─ 🕘 Последние плейлисты → Недослушанное — сохранённое кнопкой, чтобы продолжить
   ├─ 🔍 Мои поиски             — артисты, добавленные из веб-поиска
   ├─ 🆕 Новинки
   ├─ 🏆 Топ Zaycev.net         → За день / За неделю / За месяц
@@ -53,9 +53,6 @@ class ZaycevProvider(ServiceProvider):
 
         if object_id == ZAYCEV:
             items: List[str] = []
-            n_cur = t.current_playlist_count("zaycev")
-            if n_cur:
-                items.append(t._container("zaycev:current", ZAYCEV, "* Текущий плейлист", n_cur))
             items.extend([
                 t._container(ZY_SAVED, ZAYCEV, "🔍 Мои поиски", len(t.zy_saved_searches())),
                 t._container(ZY_FAV, ZAYCEV, "⭐ Избранное", len(t.site_favorites("zaycev"))),

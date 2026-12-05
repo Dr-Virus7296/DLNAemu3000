@@ -26,12 +26,6 @@ class PromoDjProvider(ServiceProvider):
         if object_id == PROMODJ:
             items = []
             try:
-                n_cur = self.t.current_playlist_count("promodj")
-                if n_cur:
-                    items.append(self.t._container("promodj:current", PROMODJ, "* Текущий плейлист", n_cur))
-            except Exception as e:
-                log.warning("promodj current: %s", e)
-            try:
                 n_saved = len(self.t.pd_saved_searches())
                 if n_saved:
                     items.append(self.t._container(PD_SAVED, PROMODJ, "🔍 Мои поиски", n_saved))
