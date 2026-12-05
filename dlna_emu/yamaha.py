@@ -193,6 +193,21 @@ def _probe_sticky(self, act, key) -> bool:
 # YXC (MusicCast, HTTP/JSON)
 # ---------------------------------------------------------------------------
 
+# хук «у ресивера что-то изменилось» (fn(client)) — им пользуется push-API для приложения (appapi.py);
+# по умолчанию None, поведение прежнее. Вызывается из потока приёма: быстро и без исключений.
+_CHANGE_HOOK = None
+
+
+def _fire_change(c) -> None:
+    hook = _CHANGE_HOOK
+    if hook is not None:
+        try:
+            hook(c)
+        except Exception:   # noqa: BLE001
+            pass
+
+
+
 class _YxcEvents(threading.Thread):
     """Приём UDP-событий YXC. Ресивер шлёт JSON на порт из заголовка X-AppPort ~10 минут после
     последнего запроса с этим заголовком (каждый наш запрос продлевает подписку)."""
@@ -326,6 +341,9 @@ class YxcClient:
     def on_event(self, d: dict) -> None:
         """Разбор события: быстрые поля применяем сразу, остальное — пометка «нужно перечитать»."""
         self._ev_seen = True
+        bodies = [b for b in d.values() if isinstance(b, dict)]
+        if not (bodies and all(set(b) <= {"play_time", "total_time"} for b in bodies)):
+            _fire_change(self)
         for zone, body in d.items():
             if not isinstance(body, dict):
                 continue
@@ -724,6 +742,18 @@ _XML_CAP_MAP = {
 }
 
 
+def _sleep_snap(minutes) -> int:
+    """Yamaha принимает только 0 / 30 / 60 / 90 / 120 минут (YXC setSleep и XML Sleep: Off / 30 min …); прочее
+    ресивер отвергает (YXC response_code 3). Округляем вверх до ближайшего допустимого: 15 → 30, 100 → 120."""
+    try:
+        m = int(float(minutes or 0))
+    except (TypeError, ValueError):
+        m = 0
+    if m <= 0:
+        return 0
+    return min(120, -(-m // 30) * 30)
+
+
 def _onoff(t: Optional[str]) -> Optional[bool]:
     return None if t is None else t.strip().lower() in ("on", "1", "true")
 
@@ -1054,9 +1084,10 @@ class XmlClient:
         self.state.dialogue_lift = int(n)
 
     def set_sleep(self, minutes: int, zone: str = "main") -> None:
-        v = "Off" if int(minutes) <= 0 else f"{int(minutes)} min"
+        m = _sleep_snap(minutes)
+        v = "Off" if m <= 0 else f"{m} min"
         self._put(f"<Power_Control><Sleep>{v}</Sleep></Power_Control>", zone)
-        self.state.sleep = int(minutes)
+        self.state.sleep = m
 
     def set_scene(self, num: int, zone: str = "main") -> None:
         self._put(f"<Scene><Scene_Sel>Scene {int(num)}</Scene_Sel></Scene>", zone)
@@ -1461,7 +1492,7 @@ class YamahaManager:
         s = c.state
         d = {"ok": True, "response": extra.pop("response", None),
              "state": {"power": s.power, "volume": s.volume, "mute": s.mute, "input": s.input,
-                       "playing": s.playing}}
+                       "playing": s.playing}, "sleep": s.sleep}
         d.update(extra)
         return d
 
@@ -1617,8 +1648,9 @@ class YamahaManager:
             c.call("main/setSoundProgram", program=arg)
             c.state.sound_program = arg
         elif name == "sleep":
-            c.call("main/setSleep", sleep=int(arg or 0))
-            c.state.sleep = int(arg or 0)
+            m = _sleep_snap(arg)
+            c.call("main/setSleep", sleep=m)
+            c.state.sleep = m
         elif name == "extra_bass":
             first, second = ("setBassExtension", "setExtraBass") if c.bass_ext else ("setExtraBass", "setBassExtension")
             try:

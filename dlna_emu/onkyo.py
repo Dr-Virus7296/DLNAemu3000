@@ -34,6 +34,9 @@ _ACK_TIMEOUT = 0.8
 _LIST_CHANGING = ("NLSL", "NLAI", "NTC", "NSV", "SLI", "PWR")
 DISCOVERY_TIMEOUT = 3.0
 CMD_TIMEOUT = 3.5
+# хук «пришло сообщение от ресивера» (fn(client, "!1NTI…")) — им пользуется push-API для приложения (appapi.py);
+# вызывается из потока чтения, поэтому обязан быть быстрым и не бросать исключений
+_MSG_HOOK = None
 CONNECT_TIMEOUT = 3.0
 
 
@@ -372,21 +375,48 @@ class eISCP:
 
     # --- предел громкости ------------------------------------------------------------------------
     def vol_cap(self, zone: str = "1") -> int:
-        """Максимум для MVL/ZVL/VL3. Из NRI (volmax при шаге 1) — иначе 100 для главной зоны и зон 2/3;
-        при шаге 0,5 дБ шкала ресивера иная — оставляем прежние 200. Если ресивер сам сообщил громкость выше — берём её."""
+        """Максимум для MVL/ZVL/VL3. NRI даёт volmax в показаниях дисплея; при шкале 0,5 (volstep=0, как у TX-RZ30)
+        значение MVL вдвое крупнее: дисплей 100 = MVL 200. Если ресивер сам сообщил громкость выше — берём её."""
         info = self._nri_info or {}
         vm = (info.get("volmax") or {}).get(zone)
-        step = (info.get("volstep") or {}).get(zone, "0")
-        if vm and step in ("", "0"):
-            cap = int(vm)
-        elif vm:
-            cap = 200
+        vm = int(vm) if vm and str(vm).isdigit() and int(vm) > 0 else 0
+        if self.vol_unit(zone) == 0.5:
+            cap = min(255, 2 * vm) if vm else 200
         else:
-            cap = 100
+            cap = vm or 100
         seen = self.state.volume if zone == "1" else (self.state.zones.get(zone) or {}).get("volume")
         if isinstance(seen, int) and seen > cap:
             cap = seen
         return cap
+
+    def vol_unit(self, zone: str = "1") -> float:
+        """Сколько «показаний» ресивера в одной единице MVL: 0,5 у моделей с шагом 0,5 (шкала 0…200), иначе 1."""
+        if VOL_UNIT_MODE in ("0.5", "1"):
+            return float(VOL_UNIT_MODE)
+        info = self._nri_info or {}
+        step = (info.get("volstep") or {}).get(zone)
+        if step == "0":                                # volstep=0 — шаг 0,5 (TX-RZ30: дисплей 100 = MVL 200)
+            return 0.5
+        if step not in (None, ""):
+            return 1.0
+        vm = (info.get("volmax") or {}).get(zone)
+        if vm and str(vm).isdigit() and int(vm) > 100:
+            return 0.5
+        seen = self.state.volume if zone == "1" else (self.state.zones.get(zone) or {}).get("volume")
+        return 0.5 if isinstance(seen, int) and seen > 100 else 1.0
+
+    def vol_step_raw(self, zone: str = "1") -> int:
+        """Шаг громкости в единицах MVL (минимум 1): настройка VOL_STEP, пересчитанная под шкалу ресивера."""
+        return max(1, int(VOL_STEP / self.vol_unit(zone) + 0.5))
+
+    def vol_move_msg(self, sign: int) -> Optional[str]:
+        """Пакет «громче/тише» на настроенный шаг (абсолютный MVLxx от известной громкости); None — громкость
+        пока неизвестна, тогда остаются штатные MVLUP/MVLDOWN."""
+        cur = self.state.volume
+        if not isinstance(cur, int):
+            return None
+        new = max(0, min(self.vol_cap("1"), cur + (1 if sign > 0 else -1) * self.vol_step_raw("1")))
+        return "MVL%02X" % new
 
     def connect(self) -> None:
         with self._lock:
@@ -567,6 +597,15 @@ class eISCP:
         return None
 
     def _update_state(self, resp: str) -> None:
+        self._update_state_inner(resp)
+        hook = _MSG_HOOK
+        if hook is not None:
+            try:
+                hook(self, resp)
+            except Exception:   # noqa: BLE001 — чужой хук не должен ломать чтение ресивера
+                pass
+
+    def _update_state_inner(self, resp: str) -> None:
         if not resp or len(resp) < 5 or not resp.startswith("!"):
             return
         cmd = resp[2:5]
@@ -644,11 +683,20 @@ class eISCP:
     def power_query(self) -> Optional[str]:
         return self.raw("!1PWRQSTN")
 
+    def _volume_move(self, sign: int) -> Optional[str]:
+        msg = self.vol_move_msg(sign)
+        if msg is None:
+            self.volume_query()                      # громкость ещё не известна — спросим один раз
+            msg = self.vol_move_msg(sign)
+        if msg is None:
+            return self.raw("!1MVLUP" if sign > 0 else "!1MVLDOWN")
+        return self.raw("!1" + msg)
+
     def volume_up(self) -> Optional[str]:
-        return self.raw("!1MVLUP")
+        return self._volume_move(1)
 
     def volume_down(self) -> Optional[str]:
-        return self.raw("!1MVLDOWN")
+        return self._volume_move(-1)
 
     def volume_set(self, level: int) -> Optional[str]:
         level = max(0, min(self.vol_cap("1"), int(level)))
@@ -809,6 +857,37 @@ def send_wol(mac: bytes) -> int:
     return sent
 
 
+# Шаг громкости для кнопок −/+ и крутилки, в «показаниях» ресивера (как на его дисплее). По умолчанию 0,5.
+# Задаётся в настройках (remote_control.eiscp_volume_step) через set_vol_step().
+VOL_STEP_DEFAULT = 0.5
+VOL_STEP = VOL_STEP_DEFAULT
+
+
+# Шкала громкости: «auto» — по данным ресивера (NRI), «0.5» — одна единица MVL = 0,5 на дисплее (дисплей = MVL ÷ 2),
+# «1» — одна единица = 1. Автоопределение по NRI не у всех моделей надёжно, поэтому её можно задать вручную.
+VOL_UNIT_MODE = "auto"
+
+
+def set_vol_unit(value) -> str:
+    global VOL_UNIT_MODE
+    v = str(value or "auto").strip().replace(",", ".").lower()
+    VOL_UNIT_MODE = v if v in ("auto", "0.5", "1") else "auto"
+    return VOL_UNIT_MODE
+
+
+def set_vol_step(value) -> float:
+    """Применить шаг громкости (0,5…10). Мусор → значение по умолчанию. Возвращает принятое значение."""
+    global VOL_STEP
+    try:
+        v = float(str(value).replace(",", "."))
+        if not (v == v) or v <= 0:                     # NaN / ноль / отрицательное
+            raise ValueError(value)
+    except (TypeError, ValueError):
+        v = VOL_STEP_DEFAULT
+    VOL_STEP = max(0.5, min(10.0, round(v * 2) / 2))   # ресивер двигается не мельче 0,5
+    return VOL_STEP
+
+
 class ModeStore:
     """Режимы прослушивания, которые ресивер реально принял: результаты кнопок MOVIE / MUSIC / GAME / THX и выбор из списка.
 
@@ -929,7 +1008,9 @@ class OnkyoManager:
         self._nav_lock = threading.RLock()
         self._sync_cv = threading.Lock()
         self._sync_want = None
-        self._sync_abort = False
+        self._sync_abort = False   # устарело: оставлено для совместимости, проверяется _sync_gen
+        self._sync_gen = 0         # поколение запросов: любая новая синхронизация или ▶ увеличивает его
+        self._sync_run_gen = None  # поколение, под которым идёт текущая синхронизация
         self._sync_thread = None
         self._rx_pos = None
         self._nav_busy = False  # True while play_server_path runs — now_playing must not touch socket
@@ -1114,6 +1195,8 @@ class OnkyoManager:
         if not got:
             # идёт переход по меню NET (запуск трека): ему нельзя мешать
             msg = self._BLIND_CMDS.get(name)
+            if name in ("vol_up", "vol_down"):
+                msg = c.vol_move_msg(1 if name == "vol_up" else -1) or msg
             if name == "vol_set":
                 try:
                     msg = "MVL%02X" % max(0, min(c.vol_cap("1"), int(arg or 0)))
@@ -1288,6 +1371,7 @@ def _state_dict(self, c: "eISCP") -> dict:
         zones[zn] = zz
     return {
         "power": st.power, "volume": st.volume, "mute": st.mute,
+        "vol_unit": c.vol_unit("1"), "vol_step": c.vol_step_raw("1"), "vol_max": c.vol_cap("1"),
         "input": st.input, "input_name": input_name(st.input),
         "playing": st.playing,
         "listening": st.listening, "listening_name": listening_name(st.listening),
@@ -2599,40 +2683,69 @@ def _caps_nla(self, set_to: Optional[bool] = None) -> Optional[bool]:
     return set_to
 
 
+def _ntm_secs(responses: List[str]) -> Optional[int]:
+    """Последний NTM в ответах → текущая позиция трека, с (None — нет данных, «--:--» у радио)."""
+    pos = None
+    for r in responses:
+        if r.startswith("NTM"):
+            pos = _hms(r[3:].strip().partition("/")[0])
+    return pos
+
+
 def _confirm_playback(step, info: List[str], track_title: str, via: str = "MusicServer") -> dict:
-    """После выбора трека: убедиться, что ресивер заиграл (и не остановился), при паузе — NTCPLAY."""
+    """После выбора трека: убедиться, что ресивер заиграл (и не остановился).
+
+    Ресивер сам начинает играть выбранный трек. Лишних команд ему не шлём: NTCPLAY, отправленный в момент,
+    когда ресивер ещё буферизует поток (медленный первый байт) или уже заиграл, сбивает старт — трек уходит
+    в паузу или теряет первые секунды. Поэтому смотрим не только на статус NST, но и на движение позиции (NTM)
+    и «подталкиваем» только настоящее зависание: пауза без движения позиции в нескольких опросах подряд
+    (не раньше 3,5 с после выбора) либо «стоп» дольше 10 с. Не чаще раза в 3 с и не более двух раз.
+    """
     time.sleep(1.0)
     # Смотрим ТОЛЬКО на свежий статус (раньше «играет» из ответа на выбор трека маскировало
     # то, что ресивер через пару секунд останавливался).
     seen_play = _playing(info) is True
     first_play = time.time() if seen_play else None
     cur = None
+    playing_now = False
     st: List[str] = []
-    nudged = 0
+    nudged, last_nudge, idle = 0, 0.0, 0
+    prev_pos: Optional[int] = None
     t0 = time.time()
-    t_end = t0 + 12.0
+    t_end = t0 + 16.0
     while time.time() < t_end:
-        st = step("NSTQSTN", 0.8, 0.3)
+        st = step(["NSTQSTN", "NTMQSTN"], 0.9, 0.3)
         ch = _nst_char(st)
+        pos = _ntm_secs(st)
+        now = time.time()
+        moving = pos is not None and prev_pos is not None and pos > prev_pos
+        if pos is not None:
+            prev_pos = pos
         if ch is None:
             time.sleep(0.5)
             continue
         cur = ch
-        if ch == "P":
+        playing_now = (ch == "P") or moving
+        log.info("play confirm +%.1f с: NST=%s позиция=%s%s, подталкиваний: %d",
+                 now - t0, ch, pos, " (идёт)" if moving else "", nudged)
+        if playing_now:
             seen_play = True
-            first_play = first_play or time.time()
-            if time.time() - first_play >= 5.0:      # продержался 5 с — считаем, что поток принят
+            first_play = first_play or now
+            idle = 0
+            if now - first_play >= 5.0:              # продержался 5 с — считаем, что поток принят
                 break
-        elif ch == "p" and nudged < 2:               # пауза — подталкиваем
-            step("NTCPLAY", 0.8, 0.3)
-            nudged += 1
         elif ch == "S" and seen_play:                # начал играть и остановился
             break
-        elif ch == "S" and not seen_play and nudged < 2 and time.time() - t0 > 4.0:
-            step("NTCPLAY", 0.8, 0.3)                # за 4 с так и не заиграл — один-два пинка
-            nudged += 1
+        else:
+            idle += 1
+            since = now - t0
+            stuck = (ch == "p" and idle >= 2 and since >= 3.5) or (ch == "S" and since >= 10.0)
+            if stuck and nudged < 2 and now - last_nudge >= 3.0:
+                log.info("play confirm: ресивер завис в «%s» без движения позиции — NTCPLAY", ch)
+                step("NTCPLAY", 0.8, 0.3)
+                nudged += 1
+                last_nudge, idle = time.time(), 0
         time.sleep(0.8)
-    playing_now = (cur == "P")
     if seen_play and cur == "S":
         secs = int(time.time() - first_play) if first_play else 0
         msg = (f"ресивер начал воспроизведение, но остановил его (≈{secs} с) — поток не принят; "
@@ -2690,6 +2803,30 @@ def _pause_before_switch(self) -> bool:
         return False
 
 
+def _sync_cancel(self) -> int:
+    """Прервать идущую фоновую синхронизацию каталога (новое поколение). → номер нового поколения."""
+    with self._sync_cv:
+        self._sync_gen = getattr(self, "_sync_gen", 0) + 1
+        self._sync_abort = True
+        return self._sync_gen
+
+
+def _sync_check(self) -> None:
+    """Внутри синхронизации: если после её запуска пришёл новый запрос (▶ или другая папка) — бросить _SyncAbort.
+    Раньше флаг _sync_abort сбрасывался в False уже ПОСЛЕ захвата блокировки и опроса PWR/SLI (~1,5 с): нажатый
+    за это время ▶ «терялся», и воспроизведение ждало окончания всей синхронизации (а то и «ресивер занят»)."""
+    if getattr(self, "_sync_run_gen", None) is not None and getattr(self, "_sync_gen", 0) != self._sync_run_gen:
+        raise _SyncAbort()
+
+
+def _net_input_cmd(self) -> str:
+    """Команда выбора сетевого входа: если ресивер уже на 27 (старые модели: «Music Server»/NET), не дёргаем его
+    на 2B — синхронизация считает 27 рабочим входом, и переключение рвало бы воспроизведение/меню."""
+    c = getattr(self, "_client", None)
+    inp = ((c.state.input if c else "") or "").upper()
+    return "SLI27" if inp == "27" else "SLI2B"
+
+
 def play_server_path(
     self,
     trail: List[dict],
@@ -2706,16 +2843,34 @@ def play_server_path(
     if not self.active:
         return {"ok": False, "error": "ресивер не выбран"}
     # эксклюзивный доступ: now_playing / status не должны рвать TCP во время навигации
-    self._sync_abort = True                 # фоновая «синхронизация каталогов» уступает дорогу воспроизведению
+    _sync_cancel(self)                      # фоновая «синхронизация каталогов» уступает дорогу воспроизведению
     if not self._nav_lock.acquire(timeout=45):
         return {"ok": False, "error": "ресивер занят другой командой"}
     self._nav_busy = True
+    self._sync_run_gen = None               # это не синхронизация — прерывать нечего
+    paused = False
+    res: dict = {"ok": False, "error": "навигация не выполнена"}
     try:
-        _pause_before_switch(self)
-        return self._play_server_path_locked(trail, track, server_hint)
+        paused = _pause_before_switch(self)
+        res = self._play_server_path_locked(trail, track, server_hint)
+        return res
     finally:
+        if paused and not res.get("ok") and not res.get("started_then_stopped"):
+            _resume_after_failed_switch(self)
         self._nav_busy = False
         self._nav_lock.release()
+
+
+def _resume_after_failed_switch(self) -> None:
+    """Перед переключением трек поставили на паузу, а новый не запустился — вернуть прежнюю музыку,
+    а не оставлять ресивер молчать на паузе."""
+    try:
+        rs = self._raw_quiet("NSTQSTN", wait=1.0, quiet=0.2)
+        if _nst_char(rs) == "p":
+            self._raw_quiet("NTCPLAY", wait=0.8, quiet=0.2)
+            log.info("новый трек не запустился — снимаю прежний с паузы")
+    except Exception:                      # noqa: BLE001
+        log.debug("не удалось снять с паузы", exc_info=True)
 
 
 class _SyncAbort(Exception):
@@ -2761,15 +2916,19 @@ def _rx_resume(self, step, trail: List[dict], state: dict):
             and (cur[k].get("index") in (None, trail[k].get("index")) or trail[k].get("index") is None):
         k += 1
     if depth > k:
+        ret_lines: List[tuple] = []
         for _ in range(depth - k):
-            step("NTCRETURN", 1.5, 0.4)
+            ret_lines = _nls_lines(step("NTCRETURN", 1.5, 0.4)) or []
         rs = step("NLTQSTN", 1.5, 0.3)
-        nlt, lines = _nlt_info(rs), _nls_lines(rs)
+        # NLTQSTN отвечает одним NLT без строк — строки списка берём из ответа на последний «Назад»
+        nlt, lines = _nlt_info(rs), (_nls_lines(rs) or ret_lines)
         if not nlt or nlt["layer"] != lroot + k:
             return None
         if k > 0 and not _title_ok(cur[k - 1].get("title") or "", nlt.get("title") or ""):
             return None
-    if not lines:
+    # Без строк на экране всё равно можно идти по номеру — курсор берём из NLT (раньше без строк продолжение
+    # не срабатывало никогда: на NLTQSTN ресивер строк не присылает, и каждый раз шли с корня меню).
+    if not lines and (pos.get("base") is None or not nlt.get("total")):
         return None
     state["base"] = pos.get("base")
     self._rx_pos = {"ts": time.time(), "host": host, "trail": [dict(n) for n in cur[:k]],
@@ -2802,8 +2961,8 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
         return {"ok": False, "error": "ресивер не выбран"}
 
     def step(cmd: str, wait: float = 2.5, quiet: float = 0.4) -> List[str]:
-        if sync_only and getattr(self, "_sync_abort", False):
-            raise _SyncAbort()
+        if sync_only:
+            _sync_check(self)
         rs = self._raw_quiet(cmd, wait=wait, quiet=quiet)
         log.info("eISCP %s -> %s", cmd, rs[:14])
         return rs
@@ -2816,8 +2975,12 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
         from . import onkyo_nla
         for _attempt in ((True, False) if use_resume else (False,)):
             try:
-                r = onkyo_nla.navigate(self, trail, track if not sync_only else None, server_hint, _nlt_info,
-                                       use_resume=_attempt)
+                self._nav_abort_check = (lambda: _sync_check(self)) if sync_only else None
+                try:
+                    r = onkyo_nla.navigate(self, trail, track if not sync_only else None, server_hint, _nlt_info,
+                                           use_resume=_attempt)
+                finally:
+                    self._nav_abort_check = None
                 if sync_only or not track:
                     self._nla_ok = True
                     return {"ok": True, "synced": True}
@@ -2831,6 +2994,8 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
                     break
                 log.warning("NLA от текущего места не запустил трек (%s) — повторяю с корня", nla_err)
                 self._rx_pos = None
+            except _SyncAbort:
+                raise                        # синхронизацию прервали — не «чинить» её запасным путём
             except onkyo_nla.NlaUnsupported as e:
                 self._nla_bad_until = time.time() + 1800.0
                 _caps_nla(self, False)       # запомнить на диске: в следующий раз не тратим секунды на проверку
@@ -2881,10 +3046,21 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
         known: dict = {}                    # абсолютный номер → название (то, что успели увидеть на экране)
         for _i, _t, _p in lines:
             known.setdefault(_i, _t)
-        cur_abs = 0                         # свежеоткрытый список: курсор на первой строке
+        # Где стоит курсор: в свежеоткрытом списке — на первой строке, но после «Назад» (продолжение от текущего
+        # места) — на папке, из которой вышли. Раньше всегда считали 0 → без FLD курсор уезжал на чужой пункт.
+        cur_abs = 0
+        if nlt and state.get("base") is not None and nlt.get("cursor") not in (None, 0xFFFF):
+            c0 = nlt["cursor"] - state["base"]
+            if 0 <= c0 and (not total or c0 < total):
+                cur_abs = c0
         if index is None or index < 0 or (total and index >= total):
             # Номера нет: листаем курсором по одной строке и читаем появляющиеся снизу названия
             # (ресивер показывает окно в 10 строк и при прокрутке присылает только новую нижнюю строку).
+            if cur_abs > 0:
+                # курсор посреди списка (после «Назад») — сперва наверх, иначе начало списка не просмотрим
+                cur_abs = _goto_abs(step, 0, cur_abs, total)
+                if cur_abs != 0:
+                    return None, f"{what} «{title}»: не удалось вернуть курсор в начало списка (стоит на {cur_abs})"
             found = None
             for _n in range(total or 200):
                 rs_p = step("NTCDOWN", wait=0.6, quiet=0.12)
@@ -2929,7 +3105,7 @@ def _nav_impl(self, trail: List[dict], track: Optional[dict], server_hint: str, 
         start_i = 0
         self._rx_pos = None
         step("PWR01", 1.5, 0.4)
-        rs_in = step("SLI2B", 2.5)
+        rs_in = step(_net_input_cmd(self), 2.5)
         rs_top = step("NTCTOP", 1.5, 0.3)
         nlt = _nlt_info(rs_top) or _nlt_info(rs_in)
         top = _nls_lines(rs_top) or _nls_lines(rs_in)
@@ -3020,8 +3196,8 @@ def sync_browse(self, trail: List[dict], server_hint: str = "DLNA") -> bool:
     if not self.active:
         return False
     with self._sync_cv:
-        self._sync_want = ([dict(n) for n in trail], server_hint)
-        self._sync_abort = True               # если идёт прежняя синхронизация — пусть остановится
+        self._sync_gen = getattr(self, "_sync_gen", 0) + 1   # идущая прежняя синхронизация остановится
+        self._sync_want = ([dict(n) for n in trail], server_hint, self._sync_gen)
         if self._sync_thread is None or not self._sync_thread.is_alive():
             self._sync_thread = threading.Thread(target=self._sync_worker, name="onkyo-sync", daemon=True)
             self._sync_thread.start()
@@ -3035,7 +3211,8 @@ def sync_browse_wait(self, trail: List[dict], server_hint: str = "DLNA", timeout
         return False
     with self._sync_cv:
         self._sync_want = None                # фоновая отложенная синхронизация больше не нужна
-        self._sync_abort = True               # прерываем уже идущую фоновую
+        self._sync_gen = getattr(self, "_sync_gen", 0) + 1   # прерываем уже идущую фоновую
+        my_gen = self._sync_gen
     if not self._nav_lock.acquire(timeout=timeout):
         log.info("синхронизация каталога: ресивер занят")
         return False
@@ -3048,7 +3225,7 @@ def sync_browse_wait(self, trail: List[dict], server_hint: str = "DLNA", timeout
         if c.state.power is False or (c.state.input or "").upper() not in ("2B", "27"):
             log.debug("синхронизация каталога пропущена: питание=%s вход=%s", c.state.power, c.state.input)
             return False
-        self._sync_abort = False
+        self._sync_run_gen = my_gen           # нажали ▶ / открыли другую папку, пока ждали, — сразу прервёмся
         self._nav_busy = True
         res = self._play_server_path_locked(trail, None, server_hint, sync_only=True)
         ok = bool(res.get("ok"))
@@ -3059,6 +3236,7 @@ def sync_browse_wait(self, trail: List[dict], server_hint: str = "DLNA", timeout
     except Exception:                          # noqa: BLE001
         log.exception("синхронизация каталога (ожидание)")
     finally:
+        self._sync_run_gen = None
         self._nav_busy = False
         self._nav_lock.release()
     return ok
@@ -3071,7 +3249,9 @@ def _sync_worker(self) -> None:
             want, self._sync_want = self._sync_want, None
         if not want:
             return
-        trail, hint = want
+        trail, hint, gen = want
+        if gen != self._sync_gen:
+            continue                           # уже есть более новый запрос (▶ или другая папка)
         if not self._nav_lock.acquire(timeout=8):
             with self._sync_cv:
                 if self._sync_want is None:
@@ -3085,7 +3265,7 @@ def _sync_worker(self) -> None:
             if c.state.power is False or (c.state.input or "").upper() not in ("2B", "27"):
                 log.debug("синхронизация каталога пропущена: питание=%s вход=%s", c.state.power, c.state.input)
                 continue
-            self._sync_abort = False
+            self._sync_run_gen = gen
             self._nav_busy = True
             res = self._play_server_path_locked(trail, None, hint, sync_only=True)
             if res.get("ok"):
@@ -3095,6 +3275,7 @@ def _sync_worker(self) -> None:
         except Exception:                      # noqa: BLE001 — фоновая задача не должна падать молча и громко
             log.exception("синхронизация каталога")
         finally:
+            self._sync_run_gen = None
             self._nav_busy = False
             self._nav_lock.release()
 
@@ -3243,6 +3424,7 @@ def _now_playing_locked(self) -> dict:
                 out["input"] = r[3:].strip().upper()
         c = self.client()
         if c and c.state:
+            out["vol_unit"], out["vol_step"], out["vol_max"] = c.vol_unit("1"), c.vol_step_raw("1"), c.vol_cap("1")
             if out["volume"] is None and c.state.volume is not None:
                 out["volume"] = c.state.volume
             if out["mute"] is None and c.state.mute is not None:

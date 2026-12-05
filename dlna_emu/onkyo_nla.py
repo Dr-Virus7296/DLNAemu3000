@@ -106,6 +106,9 @@ class NlaNavigator:
     def step(self, cmd: str, wait: float = 2.5, quiet: float = 0.35, until: Optional[Callable] = None) -> List[str]:
         if time.time() > self.t_end:
             raise NlaError("превышено время навигации")
+        chk = getattr(self.m, "_nav_abort_check", None)
+        if chk:
+            chk()                      # фоновая синхронизация прервана (▶ или другая папка) — бросает исключение
         # until — вернуться сразу, как пришёл нужный ответ (а не ждать «тишины» quiet): так делает и штатное
         # приложение Onkyo — NLAI → NLT нового списка приходит через ~0,1–0,25 с
         rs = self.m._raw_quiet(cmd, wait=wait, quiet=quiet, until=until)
@@ -370,7 +373,9 @@ def _from_root(nav: "NlaNavigator", mgr, server_hint: str, nlt_info: Callable) -
     from .onkyo import _best_line, _nls_lines
 
     nav.step("PWR01", 1.5, 0.4)
-    rs_in = nav.step("SLI2B", 2.5)
+    c = getattr(mgr, "_client", None)
+    inp = ((c.state.input if c else "") or "").upper()
+    rs_in = nav.step("SLI27" if inp == "27" else "SLI2B", 2.5)
     rs_top = nav.step("NTCTOP", 1.5, 0.3)
     top = _nls_lines(rs_top) or _nls_lines(rs_in)
     nlt = nlt_info(rs_top) or nlt_info(rs_in)

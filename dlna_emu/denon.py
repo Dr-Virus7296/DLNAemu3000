@@ -17,7 +17,12 @@ Denon_AVR-Remote (ReXx09); ничего «от себя» не добавлен�
 * mute: ``MUON`` / ``MUOFF`` (``MU?``), зоны — ``Z2MUON`` / ``Z2MUOFF`` (``Z2MU?``);
 * вход: ``SI<код>`` (``SIDVD``, ``SISERVER``; запрос ``SI?``), зоны — ``Z2<код>`` (``Z2SOURCE`` — как главная);
 * режим звука: ``MS<имя>`` (``MSSTEREO``; запрос ``MS?``), быстрый выбор ``MSQUICK<n>`` / ``Z2QUICK<n>``;
-* имя ресивера в сети: ``NSFRN ?``.
+* имя ресивера в сети: ``NSFRN ?``;
+* таймер сна главной зоны: ``SLPOFF`` / ``SLP030`` (минуты 001…120, три цифры; запрос ``SLP?``) — по официальным
+  таблицам «DENON AVR control protocol» (AVR-1912/2112, 1713, X-серия).
+
+Громкость ``MV99`` (``Z299``) на многих моделях — это «---» (минимум), а не +19 дБ: так в официальных таблицах
+(AVR-1912/2112: «80=0dB, 99=---(MIN), 995=-80.5dB»).
 
 DLNA
 ----
@@ -110,6 +115,7 @@ class DenonState:
     input: Optional[str] = None           # имя входа, напр. "DVD"
     surround: Optional[str] = None        # режим звука, напр. "STEREO"
     friendly: str = ""                    # NSFRN — имя ресивера в сети
+    sleep: Optional[int] = None           # SLP: минуты до выключения (0 — таймер выключен)
     zones: Dict[str, dict] = field(default_factory=dict)       # "2"/"3" → power/volume/mute/input
     zone_present: Dict[str, Optional[bool]] = field(default_factory=lambda: {"2": None, "3": None})
     zone_miss: Dict[str, int] = field(default_factory=lambda: {"2": 0, "3": 0})
@@ -132,6 +138,8 @@ def parse_volume(s: str) -> Optional[int]:
     s = (s or "").strip()
     if not s.isdigit():
         return None
+    if s in ("99", "995"):
+        return 0                          # «---» (минимум): у ресиверов Denon это 99, а не +19 дБ
     if len(s) <= 2:
         return int(s) * 2
     if len(s) == 3:
@@ -171,6 +179,21 @@ _IAC = re.compile(rb"\xff[\xfb-\xfe][\x00-\xff]|\xff\xfa[\x00-\xff]*?\xff\xf0")
 # ---------------------------------------------------------------------------
 # Клиент
 # ---------------------------------------------------------------------------
+
+# хук «у ресивера что-то изменилось» (fn(client)) — им пользуется push-API для приложения (appapi.py);
+# по умолчанию None, поведение прежнее. Вызывается из потока приёма: быстро и без исключений.
+_CHANGE_HOOK = None
+
+
+def _fire_change(c) -> None:
+    hook = _CHANGE_HOOK
+    if hook is not None:
+        try:
+            hook(c)
+        except Exception:   # noqa: BLE001
+            pass
+
+
 
 class DenonClient:
     """Постоянное TCP-соединение: поток-читатель разбирает строки и обновляет состояние."""
@@ -289,6 +312,7 @@ class DenonClient:
             self._seq += 1
             self._lines.append((self._seq, text))
             self._cv.notify_all()
+        _fire_change(self)
         log.debug("denon ← %s", text)
 
     def _zone(self, n: str) -> dict:
@@ -319,6 +343,12 @@ class DenonClient:
             pass                                              # быстрый выбор — не режим звука
         elif ln.startswith("MS"):
             st.surround = ln[2:].strip()
+        elif ln.startswith("SLP"):
+            v = ln[3:].strip()
+            if v == "OFF":
+                st.sleep = 0
+            elif v.isdigit():
+                st.sleep = int(v)
         elif ln.startswith("NSFRN"):
             name = ln[5:].strip()
             if name and name != "?":
@@ -416,6 +446,7 @@ class DenonClient:
             self.request("MU?", ("MU",), timeout=1.0)
             self.request("SI?", ("SI",), timeout=1.0)
             self.request("MS?", ("MS",), timeout=1.0)
+            self.request("SLP?", ("SLP",), timeout=0.8)
         if not st.friendly:
             self.send("NSFRN ?")
         for n in ("2", "3"):
@@ -694,6 +725,7 @@ class DenonManager:
             "zone_inputs": [{"id": k, "text": v} for k, v in INPUTS + ZONE_INPUTS],
             "proto": "denon", "model": (self.active.model if self.active else "") or st.friendly or "Denon",
             "port": c.port, "max_db": self.max_db, "protocol": PROTOCOL_TITLE,
+            "sleep": st.sleep,
         }
 
     def live_state(self) -> dict:
@@ -745,6 +777,7 @@ class DenonManager:
             "source": d.get("input_name") or "", "repeat": None, "shuffle": None, "stream": False,
             "pos": info["pos"] if has_t else None, "dur": info["dur"] if has_t else None,
             "pos_age": 0.0, "vol_max": VOL_RAW_MAX, "power": c.state.power, "control_only": True,
+            "vol_db_zero": VOL_RAW_ZERO, "vol_db_step": 0.5,   # плеер показывает громкость в дБ
             "input": d.get("input") or "",
             "net_input": ((d.get("input") or "").upper() in NET_INPUT_NAMES) if d.get("input") else None,
         }
@@ -879,6 +912,17 @@ class DenonManager:
             c.send("MS" + code)
             time.sleep(0.4)
             c.request("MS?", ("MS",), timeout=1.2)
+        elif name == "sleep" and zone == "main":
+            try:
+                mins = int(float(arg or 0))
+            except ValueError:
+                return {"ok": False, "error": "минуты сна — число (0 — выключить)"}
+            mins = 0 if mins <= 0 else max(1, min(120, mins))      # протокол: 001…120 минут
+            r = c.request("SLPOFF" if mins == 0 else f"SLP{mins:03d}", ("SLP",), timeout=1.5)
+            if r is None:
+                c.request("SLP?", ("SLP",), timeout=1.0)
+            st.sleep = mins if st.sleep is None else st.sleep
+            return self._ok(c, sleep=mins)
         elif name == "quick":
             if not re.fullmatch(r"[1-4]", arg):
                 return {"ok": False, "error": "Quick Select — номер 1…4"}

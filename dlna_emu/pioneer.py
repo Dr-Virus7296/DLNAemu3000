@@ -44,6 +44,16 @@ Favorites, Spotify…), семейство I — USB/iPod.
   11 pause, 20 stop, 12/13 пред./след., 14/15 назад/вперёд, 34 повтор, 35 случайно, 32/33 в избранное/удалить);
   USB — ``nnIP`` (13 вверх, 14 вниз, 15 вправо, 16 влево, 17 ввод, 19 назад; 00 play, 01 pause, 02 stop,
   03/04 пред./след., 05/06 назад/вперёд, 07 повтор, 08 случайно).
+
+Особенности, известные по чужим проектам (FHEM 70_PIONEERAVR, aiopioneer / pioneer_async, Home Assistant):
+
+* процессор ресивера в режиме ожидания «спит»: по таблицам Pioneer FY13/FY14 перед первой командой нужно послать
+  CR и подождать ~100 мс, иначе первая команда теряется (на новом соединении она возвращала ошибку). Поэтому при
+  подключении и перед PO шлём пустую строку, а PO без ответа повторяем;
+* часть моделей (например VSX-S510) не умеет ставить громкость числом (``nnnVL`` → E04) — тогда громкость
+  выставляется шагами VU/VD (как ``volume_step_only`` в aiopioneer);
+* таймер сна: ``?SAB`` / ``nnnSAB`` (000 — выкл., 030 / 060 / 090 минут; у пульта тоже только 30/60/90). Команду
+  сначала проверяем запросом ``?SAB``: если ресивер отвечает ошибкой, кнопка сна сообщает, что модель не умеет.
 """
 
 from __future__ import annotations
@@ -170,6 +180,8 @@ class PioneerState:
     extras_present: Optional[bool] = None  # ресивер ответил на ?HDO/?HO/?PQ (иначе не опрашиваем)
     net: Dict[str, NetScreen] = field(default_factory=lambda: {"H": NetScreen(), "I": NetScreen()})
     errors: str = ""                      # последняя ошибка ресивера (E02/E03/E04/E06/B00)
+    sleep: Optional[int] = None           # SAB: минуты до выключения (0 — таймер выключен)
+    sleep_ok: Optional[bool] = None       # ресивер понимает ?SAB (None — ещё не спрашивали)
 
 
 _ERRORS = {
@@ -268,6 +280,21 @@ def _tcp_probe(host: str, port: int, timeout: float = 2.5) -> bool:
         return False
 
 
+# хук «у ресивера что-то изменилось» (fn(client)) — им пользуется push-API для приложения (appapi.py);
+# по умолчанию None, поведение прежнее. Вызывается из потока приёма: быстро и без исключений.
+_CHANGE_HOOK = None
+
+
+def _fire_change(c) -> None:
+    hook = _CHANGE_HOOK
+    if hook is not None:
+        try:
+            hook(c)
+        except Exception:   # noqa: BLE001
+            pass
+
+
+
 class PioneerClient:
     """Постоянное TCP-соединение: поток-читатель разбирает строки и обновляет состояние."""
 
@@ -301,6 +328,11 @@ class PioneerClient:
         try:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        try:
+            s.sendall(b"\r")                 # разбудить процессор ресивера (таблицы Pioneer: CR и 100 мс)
+            time.sleep(0.1)
         except OSError:
             pass
         with self._cv:
@@ -368,7 +400,11 @@ class PioneerClient:
                 self._apply(st, line)
             except Exception:                    # noqa: BLE001 — кривая строка не должна ронять поток
                 log.debug("pioneer: не разобрана строка %r", line, exc_info=True)
+            # будим ждущих ответа ВНУТРИ блокировки: notify_all() без неё бросал RuntimeError, и поток приёма
+            # умирал на первой же строке ресивера — дальше ответы не разбирались, команды ждали до тайм-аута
             self._cv.notify_all()
+        if not line.startswith("FL"):
+            _fire_change(self)
         log.debug("pioneer ← %s", line)
 
     @staticmethod
@@ -405,6 +441,8 @@ class PioneerClient:
             h = ln[4:]
             raw = bytes.fromhex(h[: len(h) // 2 * 2])
             st.display = "".join(chr(b) if 32 <= b < 127 else " " for b in raw).strip()
+        elif re.fullmatch(r"SAB\d{3}", ln):
+            st.sleep = int(ln[3:6]); st.sleep_ok = True
         elif ln.startswith("RGB") and len(ln) > 6:
             st.input_names[ln[3:5]] = ln[6:].strip()
         elif re.fullmatch(r"HDO\d", ln):
@@ -543,6 +581,11 @@ class PioneerClient:
             for q, pre in (("?V", ("VOL",)), ("?M", ("MUT",)), ("?F", ("FN",)), ("?S", ("SR",)),
                            ("?L", ("LM",)), ("?FL", ("FL",))):
                 self.request(q, pre, timeout=1.0)
+            if st.sleep_ok is not False:
+                r = self.request("?SAB", ("SAB", "E0", "B0"), timeout=0.8)
+                if r is not None and r.startswith("E0"):
+                    st.sleep_ok = False          # модель не знает команды — больше не спрашиваем
+                st.errors = ""
         if st.power is not False and st.extras_present is not False:
             got = [self.request(q, (pre,), timeout=1.0) for q, pre in (("?HDO", "HDO"), ("?HO", "HO"), ("?PQ", "PQ"))]
             if all(r is None or r.startswith(("E0", "B0")) for r in got):
@@ -836,6 +879,7 @@ class PioneerManager:
             "port": c.port, "max_db": self.max_db,
             "protocol": PROTOCOL_TITLE, "years": PROTOCOL_YEARS,
             "net": self._net_dict(c),
+            "sleep": st.sleep, "sleep_ok": st.sleep_ok,
         }
 
     @staticmethod
@@ -959,7 +1003,8 @@ class PioneerManager:
             "source": d.get("input_name") or "", "repeat": None, "shuffle": None, "stream": False,
             "pos": info["pos"] if has_t else None, "dur": info["dur"] if has_t else None,
             "pos_age": round(info["age"], 2) if (has_t and info["playing"] is not False) else 0.0,
-            "vol_max": VOL_RAW_MAX, "power": c.state.power, "control_only": True,
+            "vol_max": VOL_RAW_MAX, "power": c.state.power, "control_only": True, "sleep_ok": c.state.sleep_ok,
+            "vol_db_zero": 161, "vol_db_step": 0.5,      # плеер показывает громкость в дБ (161 = 0 дБ, шаг 0,5)
             "input": d.get("input") or "",
             "net_input": (d.get("input") in NET_INPUT_CODES) if d.get("input") else None,
         }
@@ -1016,7 +1061,11 @@ class PioneerManager:
             c.refresh()
             return self._ok(c)
         if name == "power_on":
-            c.request(z["pon"], ("PWR", "APR", "BPR"), timeout=2.5)
+            # из режима ожидания: сначала CR и ~100 мс (будим процессор), PO без ответа — ещё раз
+            c.send("")
+            time.sleep(0.1)
+            if c.request(z["pon"], ("PWR", "APR", "BPR"), timeout=2.5) is None:
+                c.request(z["pon"], ("PWR", "APR", "BPR"), timeout=2.5)
         elif name == "power_off":
             c.request(z["poff"], ("PWR", "APR", "BPR"), timeout=2.5)
         elif name == "power_toggle":
@@ -1043,7 +1092,11 @@ class PioneerManager:
             if zone == "main":
                 raw = db_to_raw(val) if name == "vol_set_db" else int(val)
                 raw = max(0, min(raw, self._cap_raw()))
-                c.send(f"{raw:03d}{z['vset']}")
+                r = c.request(f"{raw:03d}{z['vset']}", ("VOL", "E0"), timeout=1.2)
+                if r is not None and r.startswith("E0"):
+                    # модель не ставит громкость числом (VSX-S510 и др.) — доводим шагами VU/VD
+                    st.errors = ""
+                    self._vol_by_steps(c, raw)
             else:
                 raw = db_to_raw(val, zone) if name == "vol_set_db" else int(val)
                 c.send(f"{max(0, min(raw, ZVOL_RAW_MAX)):02d}{z['vset']}")
@@ -1065,6 +1118,23 @@ class PioneerManager:
             if not re.fullmatch(r"[0-9a-fA-F]{4}", arg):
                 return {"ok": False, "error": "режим — 4 цифры, например 0010"}
             c.request(f"{arg}SR", ("SR",))
+        elif name == "sleep" and zone == "main":
+            try:
+                mins = int(float(arg or 0))
+            except ValueError:
+                return {"ok": False, "error": "минуты сна — число (0 — выключить)"}
+            if st.sleep_ok is False:
+                return {"ok": False, "error": "эта модель не принимает таймер сна по сети — только с пульта"}
+            # у Pioneer только 30 / 60 / 90 минут: округляем вверх до ближайшего
+            mins = 0 if mins <= 0 else min(90, -(-mins // 30) * 30)
+            r = c.request(f"{mins:03d}SAB", ("SAB", "E0", "B0"), timeout=1.5)
+            if r is not None and r.startswith("E0"):
+                st.sleep_ok = False
+                st.errors = ""
+                return {"ok": False, "error": "эта модель не принимает таймер сна по сети — только с пульта"}
+            if r is None:
+                c.request("?SAB", ("SAB",), timeout=1.0)
+            return self._ok(c, sleep=mins)
         elif name in ("hdmi_out", "hdmi_audio", "pqls") and zone == "main":
             suffix, hi = {"hdmi_out": ("HDO", 2), "hdmi_audio": ("HO", 1), "pqls": ("PQ", 1)}[name]
             if not re.fullmatch(r"\d", arg) or int(arg) > hi:
@@ -1091,6 +1161,21 @@ class PioneerManager:
             err, st.errors = st.errors, ""
             return {"ok": False, "error": err}
         return self._ok(c)
+
+    def _vol_by_steps(self, c: PioneerClient, target: int) -> None:
+        """Громкость шагами VU/VD до target (для моделей без «nnnVL»). Не дольше ~80 шагов; стоп, если не двигается."""
+        st = c.state
+        if st.volume is None:
+            c.request("?V", ("VOL",), timeout=1.0)
+        for _ in range(80):
+            cur = st.volume
+            if cur is None or cur == target:
+                break
+            up = target > cur
+            if c.request("VU" if up else "VD", ("VOL",), timeout=1.0) is None or st.volume == cur:
+                break                                  # ответа нет / не сдвинулась — дальше не толкаем
+            if (up and st.volume >= target) or (not up and st.volume <= target):
+                break
 
     # ---- каталоги NET / USB ----
     _NW = {"up": 26, "down": 27, "right": 28, "left": 29, "enter": 30, "back": 31,

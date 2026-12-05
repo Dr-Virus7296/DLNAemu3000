@@ -415,6 +415,9 @@ class CoverService:
         self.max_src_bytes = max(self.max_bytes, 12 * 1024 * 1024) if Image else self.max_bytes
         self.max_px = int(max_px or 0)
         self.yandex_size = yandex_size
+        # крупные обложки (hq) — для экранов телефона и браузера; ресиверу — max_px / размеры выше
+        self.hq_px = 1200
+        self._tl = threading.local()
         # чтение тегов с USB — не больше 3 одновременно, чтобы не душить музыку на слабом роутере
         self._io_sem = threading.BoundedSemaphore(3)
         self._cache_items = int(cache_items)
@@ -490,7 +493,25 @@ class CoverService:
         return None
 
     # --- публичный вход
-    def get(self, kind: str, ident: str, radio_wait: float = 0.0) -> Optional[Cover]:
+    @property
+    def _hq(self) -> bool:
+        return bool(getattr(self._tl, "hq", False))
+
+    def get(self, kind: str, ident: str, radio_wait: float = 0.0, hq: bool = False) -> Optional[Cover]:
+        """hq=True — крупная обложка (до hq_px, у площадок 1000x1000) для телефона/браузера; кэшируется отдельно."""
+        if not hq or kind == "radio":
+            return self._get(kind, ident, radio_wait)
+        self._tl.hq = True
+        try:
+            res = self._get(kind, ident, radio_wait)
+        finally:
+            self._tl.hq = False
+        if not res:
+            # крупной нет (или площадка не отдала) — обычная, как у ресивера: лучше маленькая, чем никакой
+            res = self._get(kind, ident, radio_wait)
+        return res
+
+    def _get(self, kind: str, ident: str, radio_wait: float = 0.0) -> Optional[Cover]:
         if kind == "radio":
             # динамическая обложка (меняется с треком) — мимо общего кэша и кэша промахов
             try:
@@ -499,7 +520,7 @@ class CoverService:
                 log.debug("cover radio %s: %s", ident, e)
                 res = None
             return self._normalize(res) if res else None
-        key = f"{kind}:{ident}"
+        key = ("hq:" if self._hq else "") + f"{kind}:{ident}"
         hit = self._cache_get(key)
         if hit:
             return hit
@@ -640,14 +661,15 @@ class CoverService:
     # --- приведение к «ресиверному» виду: baseline-JPEG, не больше max_px
     def _normalize(self, cov: Cover) -> Cover:
         data, mime = cov
-        if Image is None or self.max_px <= 0:
+        max_px = self.hq_px if self._hq else self.max_px
+        if Image is None or max_px <= 0:
             return cov
         try:
             im = Image.open(io.BytesIO(data))
             w, h = im.size
             is_prog = bool(im.info.get("progressive") or im.info.get("progression"))
-            if mime == "image/jpeg" and max(w, h) <= self.max_px and not is_prog \
-                    and len(data) <= 400 * 1024:
+            if mime == "image/jpeg" and max(w, h) <= max_px and (not is_prog or self._hq) \
+                    and len(data) <= (1200 if self._hq else 400) * 1024:
                 return cov                      # уже подходит — не трогаем
             if im.mode in ("RGBA", "LA", "P"):
                 im = im.convert("RGBA")
@@ -656,10 +678,10 @@ class CoverService:
                 im = bg
             elif im.mode != "RGB":
                 im = im.convert("RGB")
-            if max(w, h) > self.max_px:
-                im.thumbnail((self.max_px, self.max_px))
+            if max(w, h) > max_px:
+                im.thumbnail((max_px, max_px), Image.LANCZOS if hasattr(Image, "LANCZOS") else 1)
             out = io.BytesIO()
-            im.save(out, "JPEG", quality=85, progressive=False)
+            im.save(out, "JPEG", quality=90 if self._hq else 85, progressive=False)
             return out.getvalue(), "image/jpeg"
         except Exception as e:
             log.debug("cover normalize: %s", e)
@@ -864,18 +886,33 @@ class CoverService:
     def _yandex(self, tid: str) -> Optional[Cover]:
         if not self.yandex or not self.yandex.enabled:
             return None
+        if self._hq:
+            res = self._download(self.yandex.get_cover_url(tid, "1000x1000") or "")
+            if res:
+                return res
         url = self.yandex.get_cover_url(tid, self.yandex_size)
         return self._download(url or "")
 
     def _kion(self, tid: str) -> Optional[Cover]:
         if not self.kion or not self.kion.enabled:
             return None
+        if self._hq:
+            res = self._download(self.kion.get_cover_url(tid, "1000x1000") or "")
+            if res:
+                return res
         url = self.kion.get_cover_url(tid, self.kion_size)
         return self._download(url or "")
 
     def _deezer(self, tid: str) -> Optional[Cover]:
-        ck = "dz:" + tid
+        hq = self._hq
+        ck = ("dzhq:" if hq else "dz:") + tid
         url = self._url_cache.get(ck)
+        if not url and hq:
+            # обычная ссылка уже есть (её брал ресивер) — крупная та же, только размер в имени файла другой:
+            # …/images/cover/<md5>/250x250-000000-80-0-0.jpg → 1000x1000. Без лишнего запроса к API (там лимит).
+            small = self._url_cache.get("dz:" + tid) or ""
+            if re.search(r"/\d+x\d+-[^/]*$", small):
+                url = re.sub(r"/\d+x\d+-([^/]*)$", r"/1000x1000-\1", small)
         if not url:
             # публичный API: лимит ~50 запросов / 5 сек — слегка притормаживаем
             with self._dz_lock:
@@ -887,7 +924,8 @@ class CoverService:
             if r.status_code >= 400:
                 return None
             album = (r.json() or {}).get("album") or {}
-            url = album.get("cover_medium") or album.get("cover_big") or album.get("cover") or ""
+            url = ((album.get("cover_xl") or album.get("cover_big")) if hq else None) \
+                or album.get("cover_medium") or album.get("cover_big") or album.get("cover") or ""
             if url:
                 if len(self._url_cache) > 5000:
                     self._url_cache.clear()
@@ -947,6 +985,11 @@ class CoverService:
         zv = self.zvuk
         if not zv or not getattr(zv, "enabled", False):
             return None
+        if self._hq:
+            big = zv.get_cover_url(tid, size="1000x1000")
+            res = self._download(big, referer="https://zvuk.com/") if big else None
+            if res:
+                return res
         url = zv.get_cover_url(tid, size="400x400")
         if not url:
             return None

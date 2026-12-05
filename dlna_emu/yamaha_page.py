@@ -328,16 +328,7 @@ def yamaha_body(flash: str = "") -> str:
   <h2>Yamaha (YXC / XML)</h2>
   {head}
   <div style="margin-top:12px">
-  {_row("Питание", _btn("power_on", "⏻ Включить") + _btn("power_off", "⏻ Выключить", "ghost") + _btn("status", "⟳ Опросить", "ghost"))}
-  {_row("Громкость",
-       '<span id="vol-btns" class="okctl" style="gap:8px">'
-       + _btn("vol_down", "−") + '<span class="okval" id="yc-vol2">—</span>' + _btn("vol_up", "+")
-       + '</span>'
-       + '<span id="vol-knobw" class="knobw" hidden>'
-       + '<span class="knob" id="vol-knob" role="slider" aria-label="Громкость" tabindex="0"><i></i></span>'
-       + '<span class="muted" style="font-size:12px">крутите</span></span>'
-       + '<button type="button" class="ghost" id="vol-mode" title="Кнопки / крутилка">🎛</button>'
-       + '<span class="muted" id="yc-db"></span>')}
+  {_row("Питание", _btn("power_on", "Включить") + _btn("power_off", "Выключить", "ghost") + _btn("status", "⟳ Опросить", "ghost"))}
   {_seg("mute", "yc('mute')", "yc('unmute')", "Без звука (Mute)")}
   {_row("Воспроизведение",
        _btn("prev", "⏮") + _btn("play", "▶") + _btn("pause", "⏸") + _btn("stop", "⏹") + _btn("next", "⏭")
@@ -386,9 +377,6 @@ def yamaha_body(flash: str = "") -> str:
       {_btn("preset", "P4", "ghost", "4")}{_btn("preset", "P5", "ghost", "5")}{_btn("preset", "P6", "ghost", "6")}
       {_btn("store_preset", "💾1", "ghost", "1")}{_btn("store_preset", "💾2", "ghost", "2")}
     </div></div>
-    {_row("Sleep",
-         f'<select id="yc-sleep" onchange="ycSel(this,\'sleep\')">{sleep_opts}</select>'
-         f'<span class="muted">сейчас: <b id="yc-sleep-live">—</b></span>')}
   </div>
 
   <div class="okpane">

@@ -55,12 +55,40 @@ PLAYER_BODY = r"""
 .npg-vol .npg-b{width:38px;height:38px;border-color:var(--line2)}
 .npg-vol svg{width:18px;height:18px}
 .npg-vol [hidden]{display:none !important}
+.npg-sep{width:1px;height:26px;background:var(--line2);opacity:.7}
+#npg-power.on{color:var(--acc);border-color:var(--acc)}
+#npg-power.off{opacity:.75}
+.npg-kw{position:relative;display:inline-block;width:84px;height:84px}
+.npg-kv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text)}
+.npg-kw[hidden]{display:none !important}
+.npg-volv{min-width:46px;text-align:center;font-weight:600;font-variant-numeric:tabular-nums;color:var(--text)}
 .npg-knob{position:relative;width:84px;height:84px;border-radius:50%;background:var(--card2);border:2px solid var(--line2);
   box-shadow:var(--shadow);cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;flex:none;outline:none}
 .npg-knob:focus-visible,.npg-knob:active{border-color:var(--text);cursor:grabbing}
-.npg-knob i{position:absolute;left:50%;top:7px;width:4px;height:20px;margin-left:-2px;border-radius:2px;background:var(--text)}
+.npg-knob i{position:absolute;left:50%;top:5px;width:8px;height:8px;margin-left:-4px;border-radius:50%;background:var(--text)}
+/* метка крутилки — точка у самого края (а не черта к центру): по кругу она больше не заезжает на цифры громкости */
+.npg-kw,.npg-knob{width:92px;height:92px}
+.npg-knob::after{inset:18px !important}
+.npg-kv{font-size:15px;letter-spacing:-.02em}
 .npg-knob::after{content:"";position:absolute;inset:16px;border-radius:50%;border:1px dashed var(--line2)}
 .npg-dl{margin-top:12px}
+.npg-save{margin-top:10px;display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;width:100%}
+.npg-save-in{display:inline-flex;align-items:center;gap:8px}
+.npg-sleep{position:relative;display:inline-flex}
+#npg-sleep-btn{display:inline-flex;align-items:center;gap:6px}
+#npg-sleep-btn svg{width:16px;height:16px;flex:none}
+#npg-sleep-btn.on{color:var(--acc);border-color:var(--acc)}
+.npg-sleep-menu{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);z-index:20;display:flex;gap:4px;
+  padding:6px;background:var(--card2);border:1px solid var(--line2);border-radius:12px;box-shadow:var(--shadow);white-space:nowrap}
+.npg-sleep-menu[hidden]{display:none}
+.npg-vol .npg-sleep-menu{left:auto;right:0;transform:none}
+/* луна — такая же кнопка .npg-b, как соседние (скины красят её так же); с таймером — «пилюля» с минутами */
+.npg-vol #npg-sleep-btn{justify-content:center;padding:0}
+.npg-vol #npg-sleep-btn svg{width:18px;height:18px;fill:currentColor;stroke:none}
+.npg-vol #npg-sleep-btn #npg-sleep-lbl:empty{display:none}
+.npg-vol #npg-sleep-btn.on{width:auto;border-radius:19px;padding:0 10px}
+#npg-gear{text-decoration:none}   /* цвет — от кнопки скина (.npg-b), не от ссылки */
+.npg-save-msg{font-size:12px;color:var(--muted)}
 .npg.snap .npg-title,.npg.snap .npg-artist,.npg.snap .npg-album{opacity:.55}
 .npg-dev{margin-top:14px;font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.06em}
 .npg-right{display:flex;flex-direction:column;height:calc(100vh - 190px);min-height:440px;padding:0;overflow:hidden;position:relative}
@@ -120,7 +148,7 @@ PLAYER_BODY = r"""
 .qi .qx{width:18px;flex:none;text-align:center;font-size:11px;color:var(--muted);font-family:var(--mono)}
 .qhead{padding:10px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
 .qhead .qht{flex:1 1 160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qbtns{display:flex;gap:8px;flex:none;margin-left:auto;align-items:center}
+.qbtns{display:flex;gap:8px;flex:0 1 auto;flex-wrap:wrap;margin-left:auto;align-items:center;justify-content:flex-end;min-width:0}
 .qmw{position:relative;flex:none}
 .qhead .qbtn{flex:none;font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer}
 .qhead .qbtn:hover:not(:disabled){background:var(--card2)}
@@ -141,6 +169,11 @@ PLAYER_BODY = r"""
 .qhead .qbtn[hidden]{display:none}
 .qi.dir{cursor:pointer}.qi.dir:hover{background:var(--card2)}.qi.dir .qn{font-weight:500}
 .cat-frame{flex:1;min-height:0;width:100%;border:0;background:var(--card);display:block}.cat-frame[hidden]{display:none}
+/* «Каталоги» / «Далее»: карточка растёт по содержимому (сколько папок/треков — такой и высоты), без пустоты снизу */
+.npg-right.auto-h{height:auto;min-height:0;overflow:visible}
+.npg-right.auto-h .npg-panel.on{flex:none}
+.npg-right.auto-h .qlist{flex:none;overflow:visible;max-height:none}
+.npg-right.auto-h .cat-frame{flex:none;min-height:120px}
 .ab{padding:10px 22px}
 .ab div{display:flex;justify-content:space-between;gap:18px;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}
 .ab div span:first-child{color:var(--muted);flex:none}
@@ -163,6 +196,43 @@ PLAYER_BODY = r"""
 .npg-toast.err{border-color:#c0504d}
 @keyframes npgtoast{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
 @media (max-width:1000px){.npg{grid-template-columns:1fr}.npg-right{height:72vh}}
+/* ---- раскладка как у «Этого браузера»: сверху карточка «обложка | всё о треке и кнопки», под ней — вкладки во всю ширину ---- */
+.npg{grid-template-columns:1fr}
+.npg-left{display:block;text-align:left;padding:22px}
+.npg-top{display:grid;grid-template-columns:minmax(220px,340px) minmax(0,1fr);gap:26px;align-items:start}
+.npg-cover{max-width:none;box-shadow:0 14px 40px rgba(0,0,0,.45)}
+.npg-info{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
+.npg-info .npg-title{margin-top:2px;font-size:24px}
+.npg-info .npg-prog{margin-top:18px}
+.npg-info .npg-prog span{color:var(--text);opacity:.72}   /* время читается в любом скине (в светлых --muted почти пропадал) */
+.npg-info .npg-ctl{justify-content:flex-start;margin-top:14px;margin-left:-6px}
+.npg-info .npg-vol{flex-wrap:wrap;justify-content:flex-start;row-gap:10px}
+.npg-info .npg-save{justify-content:flex-start}
+.npg-right{height:min(62vh,640px)}
+@media (max-width:820px){
+  .npg-top{grid-template-columns:1fr;gap:16px}
+  .npg-cover{max-width:340px;width:100%;margin:0 auto}
+  .npg-info{align-items:center;text-align:center}
+  .npg-info .npg-ctl,.npg-info .npg-vol,.npg-info .npg-save{justify-content:center;margin-left:0}
+  .npg-right{height:72vh}
+}
+/* «Каталоги»: длинная очередь прокручивается внутри своей карточки (уже сыгранные — выше играющего) */
+.npg-right.auto-h .qlist{max-height:70vh;overflow:auto}
+/* текст песни во весь экран */
+.npg-tabs{align-items:center}
+.npg-full{margin-left:auto;display:grid;place-items:center;width:38px;height:38px;padding:0 !important;border-radius:10px !important}
+.npg-full svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.npg-full[hidden]{display:none}
+.npg-right.full{position:fixed;inset:0;z-index:95;height:auto !important;max-height:none;border-radius:0;margin:0;background:var(--card)}
+.npg-right.full .lyr{padding:28vh 8vw}
+.npg-right.full .ln{font-size:clamp(28px,3.6vw,52px)}
+.npg-right.full .ln.gap{font-size:22px}
+.npg-right.full .lyr.plain{padding:6vh 8vw}
+.npg-right.full .npg-tabs button[data-tab]{display:none}
+.npg-right:fullscreen{background:var(--card)}
+.npg-right.full .npg-full{width:46px;height:46px}
+.npg-right.full .npg-full svg{width:22px;height:22px}
+@media (max-width:520px){.npg-info .npg-vol{gap:8px}.npg-vol .npg-b{width:34px;height:34px}}
 /* телефон: поля текста караоке не должны быть выше панели (иначе подвал с кнопками сдвига уезжает за край),
    меню «Каталоги» — нижний лист на всю ширину вместо выпадашки, которая вылезает за экран */
 @media (max-width:700px){
@@ -181,10 +251,12 @@ PLAYER_BODY = r"""
 
 <div class="npg keep-color" id="npg">
   <section class="card npg-left">
+   <div class="npg-top">
     <div class="npg-cover">
       <img id="npg-art" class="npg-art color-img" alt="" style="display:none" referrerpolicy="no-referrer">
       <div class="npg-ph" id="npg-ph">&#9834;</div>
     </div>
+    <div class="npg-info">
     <div class="npg-title" id="npg-title">Загрузка…</div>
     <div class="npg-artist" id="npg-artist"></div>
     <div class="npg-album" id="npg-album"></div>
@@ -193,6 +265,12 @@ PLAYER_BODY = r"""
       <span id="npg-pos">0:00</span>
       <div class="npg-bar off" id="npg-bar" role="slider" tabindex="0" aria-label="Перемотка" title="Перемотка"><i id="npg-fill"></i><b id="npg-thumb"></b></div>
       <span id="npg-dur">0:00</span>
+    </div>
+    <div class="npg-save">
+      <span class="npg-save-in" id="npg-save" style="display:none">
+      <button type="button" class="small ghost" id="npg-save-btn" title="Дослушать позже. Сохраняет весь список, из которого сейчас играет трек (альбом, плейлист, страницу исполнителя или папку каталога), в папку «Недослушанное» и запоминает трек, на котором вы остановились. Потом откройте «Недослушанное» на ресивере, в приложении или в «Каталогах» — и продолжите с этого места. Ничего не сохраняется само: только по этой кнопке. Flow, волны, радио и локальные файлы сохранить нельзя.">💾 Дослушать</button>
+      </span>
+      <span class="npg-save-msg" id="npg-save-msg" role="status" aria-live="polite"></span>
     </div>
     <div class="npg-ctl">
       <button type="button" class="npg-b tg" id="npg-shuffle" data-cmd="shuffle" title="Случайный порядок" style="visibility:hidden">
@@ -211,6 +289,10 @@ PLAYER_BODY = r"""
       </button>
     </div>
     <div class="npg-vol">
+      <button type="button" class="npg-b tg" id="npg-power" title="Питание ресивера: включить / выключить (в режим ожидания)" aria-label="Питание ресивера">
+        <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+      </button>
+      <span class="npg-sep"></span>
       <button type="button" class="npg-b" id="npg-vdn" data-cmd="vol_down" title="Тише"><svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
       <button type="button" class="npg-b tg" id="npg-mute" data-cmd="mute_toggle" title="Без звука">
         <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
@@ -218,10 +300,28 @@ PLAYER_BODY = r"""
           <g id="npg-x" style="display:none"><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></g></svg>
       </button>
       <button type="button" class="npg-b" id="npg-vup" data-cmd="vol_up" title="Громче"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
-      <div class="npg-knob" id="npg-knob" role="slider" aria-label="Громкость" tabindex="0" hidden><i></i></div>
+      <span class="npg-kw" id="npg-kw" hidden><div class="npg-knob" id="npg-knob" role="slider" aria-label="Громкость" tabindex="0"><i></i></div><span class="npg-kv" id="npg-kv">&mdash;</span></span>
+      <span class="npg-volv" id="npg-volv" title="Громкость ресивера">&mdash;</span>
       <button type="button" class="npg-b tg" id="npg-vmode" title="Кнопки / крутилка" aria-label="Переключить кнопки и крутилку">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><line x1="12" y1="12" x2="12" y2="6"/></svg>
       </button>
+      <span class="npg-sleep" id="npg-sleep" style="display:none">
+        <button type="button" class="npg-b tg" id="npg-sleep-btn" aria-haspopup="true" aria-expanded="false"
+          title="Таймер сна: ресивер сам выключится через выбранное время. Нажмите и выберите 15, 30, 60 или 90 минут; «Выкл» — отменить таймер.">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z" fill="currentColor"/></svg>
+          <span id="npg-sleep-lbl"></span>
+        </button>
+        <span class="npg-sleep-menu" id="npg-sleep-menu" role="menu" hidden>
+          <button type="button" class="small ghost" data-m="0" role="menuitem">Выкл</button>
+          <button type="button" class="small ghost" data-m="15" role="menuitem">15 мин</button>
+          <button type="button" class="small ghost" data-m="30" role="menuitem">30 мин</button>
+          <button type="button" class="small ghost" data-m="60" role="menuitem">60 мин</button>
+          <button type="button" class="small ghost" data-m="90" role="menuitem">90 мин</button>
+        </span>
+      </span>
+      <a class="npg-b" id="npg-gear" href="__RX_SETTINGS__" title="Настройки этого ресивера" aria-label="Настройки ресивера">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </a>
     </div>
     <div class="npg-dev" id="npg-dev"></div>
     <div class="npg-find" id="npg-find" style="display:none">
@@ -235,6 +335,8 @@ PLAYER_BODY = r"""
       <select class="dl-fmt" id="npg-dl-fmt" title="Формат"></select>
       <button type="button" class="small ghost" id="npg-dl-track">⬇ Скачать</button></span>
     </div>
+    </div>
+   </div>
   </section>
 
   <section class="card npg-right">
@@ -244,6 +346,8 @@ PLAYER_BODY = r"""
       <button type="button" data-tab="queue">Каталоги</button>
       <button type="button" data-tab="rstn" hidden>Радиостанции</button>
       <button type="button" data-tab="about">О музыке</button>
+      <button type="button" class="npg-full" id="npg-full" title="Текст песни во весь экран (Esc — выйти)"
+        aria-label="Текст во весь экран"><svg viewBox="0 0 24 24"><polyline points="4 9 4 4 9 4"/><polyline points="20 9 20 4 15 4"/><polyline points="4 15 4 20 9 20"/><polyline points="20 15 20 20 15 20"/></svg></button>
     </div>
     <div class="npg-panel on" id="p-lyrics">
       <div class="lyr" id="lyr"><div class="msg">Ожидаю трек…</div></div>
@@ -254,7 +358,7 @@ PLAYER_BODY = r"""
         </span>
       </div>
     </div>
-    <div class="npg-panel" id="p-queue"><div class="qhead"><span class="spin" id="qspin" hidden></span><span class="qht" id="qhead"></span><div class="qbtns"><div class="qmw"><button type="button" class="qbtn" id="qbrowse" aria-haspopup="menu" aria-expanded="false" title="Быстрый переход по папкам к тому месту, откуда играет трек">📁 Каталоги ▾</button><div class="qmenu" id="qmenu" role="menu" hidden></div></div><button type="button" class="qbtn" id="qedit" title="Редактирование доступно для локальных файлов" aria-pressed="false" disabled>✎ Редактировать</button></div></div><div class="qlist" id="qlist"></div><iframe class="cat-frame" id="cat-frame" title="Каталоги" hidden></iframe><div class="cat-load" id="cat-load" role="status" aria-live="polite" hidden><span class="spin big"></span><div id="cat-load-t"></div></div></div>
+    <div class="npg-panel" id="p-queue"><div class="qhead"><span class="spin" id="qspin" hidden></span><span class="qht" id="qhead"></span><div class="qbtns"><div class="qmw"><button type="button" class="qbtn" id="qbrowse" aria-haspopup="menu" aria-expanded="false" title="Быстрый переход по папкам к тому месту, откуда играет трек">📁 Каталоги ▾</button><div class="qmenu" id="qmenu" role="menu" hidden></div></div><button type="button" class="qbtn" id="qpl" title="Создать или изменить локальный плейлист" hidden>&#127925; Плейлист</button><button type="button" class="qbtn" id="qedit" title="Редактирование доступно для локальных файлов" aria-pressed="false" disabled>✎ Редактировать</button></div></div><div class="qlist" id="qlist"></div><iframe class="cat-frame auto-h" id="cat-frame" title="Каталоги" hidden></iframe><div class="cat-load" id="cat-load" role="status" aria-live="polite" hidden><span class="spin big"></span><div id="cat-load-t"></div></div></div>
     <div class="npg-panel" id="p-rhist"><div class="qhead" id="rhead"></div><div class="qlist" id="rlist"></div></div>
     <div class="npg-panel" id="p-rstn"><div class="qhead" id="rshead"></div><div class="qlist" id="rslist"></div></div>
     <div class="npg-panel" id="p-about"><div class="ab" id="about"></div></div>
@@ -270,8 +374,13 @@ var ICON_PLAY='<svg viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4" fil
 var ICON_PAUSE='<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/></svg>';
 $('npg-pause').innerHTML=ICON_PLAY;
 
-var VOL={v:null,t:0};   /* последняя известная громкость ресивера (из ответа команды или опроса) */
-function setVol(v){if(typeof v==='number'&&!isNaN(v)){VOL.v=v;VOL.t=Date.now();}}
+var VOL={v:null,t:0,u:1,s:1,m:100};   /* громкость ресивера (из ответа команды или опроса); u — показание на дисплее за 1 ед., s — шаг в ед., m — максимум */
+function showVol(){var t='\u2014';
+  if(VOL.v!==null&&VOL.dz!=null){   /* Pioneer / Denon: сырое значение → дБ, как на дисплее ресивера */
+    var db=(VOL.v-VOL.dz)*(VOL.ds||0.5);t=(db>0?'+':db<0?'\u2212':'')+Math.abs(db).toFixed(1).replace('.',',')+' дБ';
+  }else if(VOL.v!==null){var x=VOL.v*VOL.u;t=(VOL.u%1?x.toFixed(1):String(x));}
+  ['npg-volv','npg-kv'].forEach(function(id){var el=$(id);if(el)el.textContent=t;});}
+function setVol(v){if(typeof v==='number'&&!isNaN(v)){VOL.v=v;VOL.t=Date.now();showVol();}}
 var S={np:null,key:'',t0:0,pos0:0,dur:0,playing:false,hasTime:false,
        lines:[],synced:false,idx:-1,off:0,noAuto:0,
        cover:'',wanted:'',keyV:'',host:'',polling:false,srvSig:'',rcUntil:0,rcNext:0,coverErr:'',seekHold:0};
@@ -344,13 +453,13 @@ bar.addEventListener('keydown',function(e){
 
 /* ---------------- громкость: кнопки −/+ или бесконечная крутилка ---------------- */
 (function(){
-  var knob=$('npg-knob'),mode=$('npg-vmode'),vdn=$('npg-vdn'),vup=$('npg-vup');
+  var knob=$('npg-knob'),kw=$('npg-kw'),vv=$('npg-volv'),mode=$('npg-vmode'),vdn=$('npg-vdn'),vup=$('npg-vup');
   var STEP=18,rot=0,acc=0,queue=0,busy=false,last=null;   /* 18° = один шаг громкости */
   function show(k){
-    knob.hidden=!k;vdn.hidden=k;vup.hidden=k;mode.classList.toggle('on',k);
+    kw.hidden=!k;vv.hidden=k;vdn.hidden=k;vup.hidden=k;mode.classList.toggle('on',k);
     try{localStorage.setItem('ok-volknob',k?'1':'0');}catch(e){}   /* тот же ключ, что и на странице Onkyo */
   }
-  mode.addEventListener('click',function(){show(knob.hidden);});
+  mode.addEventListener('click',function(){show(kw.hidden);});
   var saved='0';try{saved=localStorage.getItem('ok-volknob')||'0';}catch(e){}
   show(saved==='1');
   var settle=null;
@@ -363,8 +472,7 @@ bar.addEventListener('keydown',function(e){
     var n=queue,fresh=VOL.v!==null&&Date.now()-VOL.t<5000,p,target=null;
     busy=true;
     if(Math.abs(n)>1&&fresh){            /* накопилось несколько щелчков — один пакет vol_set вместо очереди */
-      var mx=(S.np&&S.np.vol_max)||100;
-      target=Math.max(0,Math.min(mx,VOL.v+n));queue=0;
+      target=Math.max(0,Math.min(VOL.m||100,VOL.v+n*(VOL.s||1)));queue=0;
       p=cmd('vol_set',String(target),true);
     }else{
       queue+=n>0?-1:1;
@@ -374,7 +482,7 @@ bar.addEventListener('keydown',function(e){
       var st=j&&j.state;
       if(st&&!j.queued&&typeof st.volume==='number')setVol(st.volume);
       else if(j&&j.ok&&!j.queued&&target!==null)setVol(target);
-      else if(j&&j.ok&&!j.queued&&VOL.v!==null)setVol(VOL.v+(n>0?1:-1));
+      else if(j&&j.ok&&!j.queued&&VOL.v!==null)setVol(Math.max(0,VOL.v+(n>0?1:-1)*(VOL.s||1)));
       else VOL.t=0;                       /* ответ неясный — следующий раз шагаем по одному */
     },function(){VOL.t=0;}).then(function(){busy=false;pump();if(!queue)settleSoon();});
   }
@@ -411,7 +519,7 @@ bar.addEventListener('keydown',function(e){
 });
 
 /* ---------------- вкладки ---------------- */
-var tabs=document.querySelectorAll('.npg-tabs button');
+var tabs=document.querySelectorAll('.npg-tabs button[data-tab]');
 var TABS=['lyrics','rhist','queue','rstn','about'];
 var CAT_INIT=__CAT_INIT__;   /* query каталога из /player?cat=… (старые ссылки /browse) */
 /* «Каталоги» внутри «Далее»: страница каталога эмулятора. Грузим при первом открытии (а не вместе со страницей) —
@@ -437,7 +545,7 @@ $('cat-frame').addEventListener('load',function(){catBusy(false);if(toastBusy)to
 function enterCat(){
   var f=$('cat-frame');
   S.qmode='browse';
-  if(!f.getAttribute('src')){catBusy(true,'Загружаю каталоги…');toast('Загружаю каталоги…',{spin:true});f.src='/browse?embed=1'+(CAT_INIT?'&'+CAT_INIT:'');}
+  if(!f.getAttribute('src')){catBusy(true,'Загружаю каталоги…');toast('Загружаю каталоги…',{spin:true});f.src='/browse?embed=1'+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+(CAT_INIT?'&'+CAT_INIT:'');}
   f.hidden=false;$('qlist').hidden=true;
   $('qhead').textContent='Выберите источник, папку или трек';
   updEdit();
@@ -448,7 +556,7 @@ function catOpen(id){   /* открыть папку каталога (id '0' �
   catBusy(true,'Открываю папку…');
   f.hidden=false;$('qlist').hidden=true;
   $('qhead').textContent='Выберите источник, папку или трек';
-  f.src='/browse?embed=1&id='+enc(id||'0');
+  f.src='/browse?embed=1'+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+'&id='+enc(id||'0');
   updEdit();
 }
 /* путь к папке, из которой играет трек: [{id,title}] от «Корня» до самой папки (кэш на 5 с) */
@@ -496,13 +604,30 @@ document.addEventListener('click',function(e){var m=$('qmenu');if(m&&!m.hidden&&
 document.addEventListener('keydown',function(e){if(e.key==='Escape')menuClose();});
 /* ---- кнопка «Редактировать»: правит теги/имена/удаляет в локальных папках (режим живёт в странице каталога) ---- */
 function feInfo(){try{var w=$('cat-frame').contentWindow;if(w&&w.feState)return w.feState();}catch(e){}return null;}
+/* ---- кнопка «Плейлист»: только в папках «Локальные файлы»; в режиме плейлиста превращается в «✓ Сохранить» ---- */
+function plInfo(){try{var w=$('cat-frame').contentWindow;if(w&&w.plState)return w.plState();}catch(e){}return null;}
+function updPl(){
+  var b=$('qpl');if(!b)return;
+  var st=(S.qmode==='browse'&&!isRadio())?plInfo():null;
+  if(!(st&&st.local)){b.hidden=true;return;}
+  b.hidden=false;b.classList.toggle('on',!!st.on);
+  b.innerHTML=st.on?'&#10003; Сохранить'+(st.n?' ('+st.n+')':''):'&#127925; Плейлист';
+  b.title=st.on?'Сохранить плейлист':'Создать или изменить локальный плейлист';
+}
+$('qpl').onclick=function(){
+  var st=plInfo();if(!st)return;
+  if(!st.enabled){toast('Включите в настройках локальные плейлисты!',{err:true,ms:6000});return;}
+  try{$('cat-frame').contentWindow.plClick();}catch(e){}
+  updPl();
+};
 function updEdit(){
+  updPl();
   var b=$('qedit');if(!b)return;
   if(isRadio()){b.hidden=true;return;}
   b.hidden=false;
   var ok=false,on=false,tip='';
   if(S.qmode==='browse'){
-    var st=feInfo();ok=!!(st&&st.editable);on=!!(st&&st.on);
+    var st=feInfo(),ps=plInfo();ok=!!(st&&st.editable)&&!(ps&&ps.on);on=!!(st&&st.on);
     tip=ok?'Режим редактирования: галочки, теги, переименование, удаление':'Редактирование доступно в папках «Локальные файлы»';
   }else{
     ok=isLocalSrc();
@@ -522,6 +647,7 @@ $('qedit').onclick=function(){
 };
 window.addEventListener('message',function(e){
   if(e.origin!==location.origin)return;
+  if(e.data==='pl-state'){updPl();updEdit();return;}   /* режим плейлиста в каталоге включили/выключили */
   if(e.data==='rx-loading'){   /* в каталоге нажали папку/ссылку/▶ — страница грузится */
     catBusy(true,'Открываю папку…');toast('Открываю папку на ресивере…',{spin:true});return;}
   if(e.data!=='rx-played')return;
@@ -529,9 +655,29 @@ window.addEventListener('message',function(e){
   toast('\u25b6 Запущено на ресивере',{ms:3500});
   poll();pollSrv();setTimeout(poll,2500);setTimeout(pollSrv,2500);setTimeout(poll,6000);
 });
+/* ---------------- текст во весь экран ---------------- */
+function lyrFull(on){
+  var rp=document.querySelector('.npg-right');if(!rp)return;
+  if(on===undefined)on=!rp.classList.contains('full');
+  rp.classList.toggle('full',on);document.documentElement.style.overflow=on?'hidden':'';
+  var b=$('npg-full');if(b){b.title=on?'Свернуть (Esc)':'Текст песни во весь экран (Esc — выйти)';
+    b.innerHTML=on?'<svg viewBox="0 0 24 24"><polyline points="9 4 9 9 4 9"/><polyline points="15 4 15 9 20 9"/><polyline points="9 20 9 15 4 15"/><polyline points="15 20 15 15 20 15"/></svg>'
+                  :'<svg viewBox="0 0 24 24"><polyline points="4 9 4 4 9 4"/><polyline points="20 9 20 4 15 4"/><polyline points="4 15 4 20 9 20"/><polyline points="20 15 20 20 15 20"/></svg>';}
+  try{
+    if(on&&rp.requestFullscreen&&!document.fullscreenElement)rp.requestFullscreen().catch(function(){});
+    else if(!on&&document.fullscreenElement)document.exitFullscreen().catch(function(){});
+  }catch(e){}
+  if(S.idx>=0)setTimeout(function(){scrollToLine(S.idx,true);},120);
+}
+$('npg-full').addEventListener('click',function(){lyrFull();});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'){var rp=document.querySelector('.npg-right');if(rp&&rp.classList.contains('full'))lyrFull(false);}});
+document.addEventListener('fullscreenchange',function(){var rp=document.querySelector('.npg-right');
+  if(!document.fullscreenElement&&rp&&rp.classList.contains('full'))lyrFull(false);});
 function openTab(name){
   Array.prototype.forEach.call(tabs,function(x){x.classList.toggle('on',x.getAttribute('data-tab')===name);});
   TABS.forEach(function(t){$('p-'+t).classList.toggle('on',t===name);});
+  var rp=document.querySelector('.npg-right');if(rp)rp.classList.toggle('auto-h',name==='queue');
+  $('npg-full').hidden=(name!=='lyrics');if(name!=='lyrics'&&rp&&rp.classList.contains('full'))lyrFull(false);
   if(name==='queue'){if(isRadio())enterCat();else loadQueue();}
   if(name==='rhist')loadRHist();
   if(name==='rstn')loadRStn();
@@ -862,7 +1008,11 @@ function poll(){
   }).catch(function(){S.polling=false;});
 }
 function applyNp(j,rtt,tr){
-  S.np=j;S.host=j.host||S.host;setVol(j.volume);
+  S.np=j;S.host=j.host||S.host;
+  if(j.vol_unit)VOL.u=j.vol_unit;if(j.vol_step)VOL.s=j.vol_step;if(j.vol_max)VOL.m=j.vol_max;
+  VOL.dz=(typeof j.vol_db_zero==='number')?j.vol_db_zero:null;VOL.ds=j.vol_db_step||0.5;
+  updPower(j.power);
+  if(typeof j.volume==='number')setVol(j.volume);else showVol();
   var hasT=(j.pos!==null&&j.pos!==undefined&&j.dur>0&&!j.stream);
   S.hasTime=hasT;S.dur=hasT?j.dur:0;S.playing=(j.playing===true);
   if(hasT&&Date.now()>=S.seekHold){S.pos0=j.pos+(j.pos_age||0)+rtt/2000;S.t0=tr;}
@@ -897,6 +1047,68 @@ function applyNp(j,rtt,tr){
     S.rcNext=Date.now()+4000;showCover(withV(base,hash(key+Date.now())));}
   if(fromSrv)S.rcUntil=0;
 }
+/* ---------------- 💾 «Дослушать»: список папки, из которой играет трек ---------------- */
+var SV={key:''};
+function updSave(){
+  var box=$('npg-save'),cl=S.cl;if(!box)return;
+  var bad={radio:1,net:1,usb:1,local:1,file:1,files:1};
+  var ok=!!(cl&&cl.track_id&&cl.service&&!bad[cl.service]&&!/flow|wave/i.test((cl.path||'')+' '+cl.track_id));   /* Flow и волны — без кнопки */
+  box.style.display=ok?'':'none';
+  var key=ok?cl.service+'|'+cl.track_id:'';
+  if(key!==SV.key){SV.key=key;$('npg-save-msg').textContent='';}   /* новый трек — старое сообщение убираем */
+}
+/* ---------------- питание ресивера ---------------- */
+var PW={state:null};
+function updPower(p){
+  var b=$('npg-power');if(!b)return;PW.state=(p===true||p===false)?p:null;
+  b.classList.toggle('on',p===true);b.classList.toggle('off',p===false);
+  b.title=p===true?'Ресивер включён — нажмите, чтобы выключить (в режим ожидания)':
+    (p===false?'Ресивер в режиме ожидания — нажмите, чтобы включить':'Питание ресивера: включить / выключить');
+}
+$('npg-power').onclick=function(){
+  var off=PW.state===true;
+  if(off&&!confirm('Выключить ресивер (перевести в режим ожидания)?'))return;
+  updPower(!off);
+  cmd(off?'power_off':'power_on').then(function(){setTimeout(poll,2500);});
+};
+/* ---------------- 🌙 таймер сна (ресивер выключится сам) ---------------- */
+var SL={min:0,until:0};
+function updSleep(){
+  var box=$('npg-sleep');if(!box)return;
+  /* сон есть у всех марок; у старых Pioneer — если модель ответила на ?SAB (sleep_ok не false) */
+  box.style.display=(S.host&&!(S.np&&S.np.sleep_ok===false))?'':'none';
+  var left=SL.until?Math.max(0,Math.ceil((SL.until-Date.now())/60000)):0;
+  if(SL.until&&!left)SL.until=0;
+  $('npg-sleep-lbl').textContent=left?left+' мин':'';
+  $('npg-sleep-btn').classList.toggle('on',!!left);
+}
+$('npg-sleep-btn').onclick=function(e){
+  e.stopPropagation();var m=$('npg-sleep-menu'),open=m.hidden;m.hidden=!open;this.setAttribute('aria-expanded',open?'true':'false');
+};
+Array.prototype.forEach.call(document.querySelectorAll('#npg-sleep-menu button'),function(b){
+  b.onclick=function(e){
+    e.stopPropagation();var mins=+b.getAttribute('data-m');$('npg-sleep-menu').hidden=true;
+    cmd('sleep',String(mins),true).then(function(j){
+      var ok=!j||j.ok!==false;
+      if(ok&&j&&typeof j.sleep==='number')mins=j.sleep;   /* ресивер мог округлить (Yamaha: 30/60/90/120, Pioneer: 30/60/90) */
+      SL.until=ok&&mins?Date.now()+mins*60000:0;
+      $('npg-save-msg').textContent=ok?(mins?'🌙 Ресивер выключится через '+mins+' мин':'Таймер сна выключен'):((j&&j.error)||'Ресивер не принял команду');
+      updSleep();
+    });
+  };
+});
+document.addEventListener('click',function(){var m=$('npg-sleep-menu');if(m&&!m.hidden){m.hidden=true;$('npg-sleep-btn').setAttribute('aria-expanded','false');}});
+setInterval(updSleep,15000);
+$('npg-save-btn').onclick=function(){
+  var b=this,m=$('npg-save-msg');if(b.disabled||!S.host)return;
+  b.disabled=true;m.textContent='Сохраняю…';
+  fetch('/api/queue/save',{method:'POST',cache:'no-store',
+    headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},body:'host='+enc(S.host)})
+    .then(function(r){return r.json();})
+    .then(function(j){b.disabled=false;
+      m.textContent=(j&&j.ok)?'Сохранено: '+j.count+' тр. — «Недослушанное»':((j&&j.error)||'Не удалось сохранить');})
+    .catch(function(){b.disabled=false;m.textContent='Ошибка связи';});
+};
 /* ---------------- скачать трек / альбом (только для стримингов) ---------------- */
 var DL=__DL_CFG__;
 function updDl(){
@@ -925,8 +1137,10 @@ function updDl(){
   }
   what.style.display=opts.length>1?'':'none';
   $('npg-dl-track').textContent=ak?'⬇ Книга':'⬇ Скачать';
-  var off=!DL.enabled,tip=off?'Укажите папку в Настройки → Загрузки':'';
-  ['npg-dl-what','npg-dl-fmt','npg-dl-track'].forEach(function(id){var e=$(id);e.disabled=off;e.title=off?tip:(id==='npg-dl-fmt'?'Формат':(id==='npg-dl-what'?'Что скачать':''));});
+  /* без папки на сервере: трек качается на этот компьютер, альбом/плейлист/книга — только в хранилище сервера */
+  var off=!DL.enabled;
+  ['npg-dl-what','npg-dl-fmt','npg-dl-track'].forEach(function(id){var e=$(id);e.disabled=false;
+    e.title=(id==='npg-dl-fmt'?'Формат':(id==='npg-dl-what'?(off?'Альбом и плейлист — только при заданной папке в Настройки → Загрузки':'Что скачать'):''));});
 }
 /* заголовок страницы: «Воспроизведение — <что именно>» */
 var SRC_NAMES={deezer:'Deezer',yandex:'Яндекс.Музыка',kion:'КИОН Музыка',zvuk:'Звук',drivemusic:'DriveMusic',
@@ -940,7 +1154,8 @@ function updHead(){
     else if(cl.service==='radio')what=cl.station||'Радио';
     else what=SRC_NAMES[cl.service]||cl.service;
   }
-  if(what!==S.headWhat){S.headWhat=what;h.textContent='Воспроизведение'+(what?' \u2014 '+what:'');}
+  if(S.headBase===undefined)S.headBase=h.textContent||'Воспроизведение';   /* вкладка ресивера: его название */
+  if(what!==S.headWhat){S.headWhat=what;h.textContent=S.headBase+(what?' \u2014 '+what:'');}
 }
 /* мини-поиск: не для радио; ищет только на площадке, откуда играет текущий трек
    (для трека, подменённого файлом с USB, — на его родной площадке); ▶ запускает найденное на ресивере */
@@ -1022,7 +1237,7 @@ function pollSrv(){
   fetch('/api/now',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
     var cl=null,list=(d&&d.clients)||[];
     for(var i=0;i<list.length;i++){if(list[i].ip===S.host){cl=list[i];break;}}
-    S.cl=cl;updDl();updFind();applyMode();updHead();updEdit();
+    S.cl=cl;updDl();updSave();updSleep();updFind();applyMode();updHead();updEdit();
     var sig=cl?[cl.title,cl.track_id].join('|'):'';
     if(sig&&sig!==S.srvSig){var first=(S.srvSig==='');S.srvSig=sig;
       if(!first){poll();setTimeout(poll,2500);setTimeout(poll,6000);}}

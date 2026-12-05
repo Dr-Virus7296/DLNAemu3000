@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import html
 import re
 import threading
 from collections import OrderedDict
@@ -65,9 +66,18 @@ def _remember(orig: str, tr: str) -> None:
             _REV.popitem(last=False)
 
 
+# Продолжение после этих символов — уже другая часть названия («… & Роки», «… feat. …», «… - live»):
+# если полное название ресивера оканчивается ПЕРЕД ними, это не «обрезано дисплеем», а самостоятельное имя.
+_SEP_AFTER = " &,;/+-\u2013\u2014([|"
+
+
 def restore(text: str) -> str:
     """Текст, который показывает ресивер (транслит) → оригинал, если мы его транслитерировали раньше.
-    Точное совпадение, затем без учёта регистра/пробелов, затем «обрезано дисплеем ресивера» (префикс)."""
+    Точное совпадение, затем без учёта регистра/пробелов, затем «обрезано дисплеем ресивера» (префикс).
+
+    Префиксное совпадение осторожное: иначе исполнитель «Playingtheangel» подхватывал хвост « & Роки» от
+    предыдущего трека «Playingtheangel & Роки». Префикс принимается, только если обрезка пришлась внутрь
+    слова (или у текста есть «…») и все подходящие записи ведут к одному и тому же оригиналу."""
     if not text or not isinstance(text, str) or _CYR_RE.search(text):
         return text
     with _LOCK:
@@ -75,10 +85,21 @@ def restore(text: str) -> str:
         if hit:
             return hit
         n = _norm(text)
+        ellipsis = n.endswith(("\u2026", "..."))
+        if ellipsis:
+            n = n.rstrip(".\u2026 ")
         if len(n) >= 8:
+            found = None
             for k in reversed(_REV):
                 if len(k) > len(n) and k.startswith(n) and k == _norm(k):
-                    return _REV[k]
+                    if not ellipsis and k[len(n)] in _SEP_AFTER:
+                        continue                      # полное имя, за которым в другом треке шло продолжение
+                    if found is None:
+                        found = _REV[k]
+                    elif _REV[k] != found:
+                        return text                   # неоднозначно — лучше показать как есть
+            if found:
+                return found
     return text
 
 
@@ -153,6 +174,11 @@ def translit_didl(didl: str) -> str:
         body = m.group("body")
         if not _CYR_RE.search(body):
             return m.group(0)
-        return m.group(1) + translit_always(body) + m.group(4)
+        tr = translit_always(body)
+        # в DIDL текст экранирован (&amp; &quot;), а ресивер показывает его уже без экранирования — запомним и так
+        raw = html.unescape(body)
+        if raw != body:
+            _remember(raw, html.unescape(tr))
+        return m.group(1) + tr + m.group(4)
 
     return _DIDL_FIELD_RE.sub(_sub, didl)

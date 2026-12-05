@@ -203,6 +203,7 @@ class ContentTree:
         # Пока папка «играет», её снимок ресиверу не пересобираем.
         self._last_play: Dict[str, float] = {}
         self._playing_fid: Dict[str, str] = {}   # key -> fid папки, из которой играет трек
+        self._last_oid: Dict[str, str] = {}      # key -> oid трека, который стартовал последним (RAM)
         # Какая папка «Текущего плейлиста» сейчас играет: key(service@ip) -> fid.
         # Нужна, когда один и тот же набор треков лежит в нескольких папках.
         self._active_fid: Dict[str, str] = {}
@@ -220,9 +221,6 @@ class ContentTree:
         self._current_legacy_path = os.path.join(self._current_dir, "current_playlists.json")
         # Настройки (веб-панель → «Текущие плейлисты»), применяются через configure_current()
         self.current_max_folders: int = self.CURRENT_FOLDERS_LIMIT   # сколько папок помнить
-        self.current_skip_artist_repeats: int = 6       # >= N треков одного исполнителя → не сохранять (0 = выкл.)
-        self.current_skip_same_album: bool = True       # у всех треков один ALBUM → не сохранять
-        self._skip_logged: set = set()
         # «Последние плейлисты»: key (service@ip) -> [{id, title, src, count, updated}].
         # Хранится ссылка на исходный контейнер (src), а не треки: при входе список каждый раз
         # заново запрашивается у стриминга и не сокращается — виден актуальный состав.
@@ -248,6 +246,7 @@ class ContentTree:
     RECENT_SERVICES = ("deezer", "drivemusic", "akniga", "yandex", "kion", "zvuk",
                        "promodj", "zaycev")
     RECENT_TITLE = "🕘 Последние плейлисты"
+    CURRENT_TITLE = "Недослушанное"      # бывший «* Текущий плейлист», лежит внутри «Последних плейлистов»
 
     _FALLBACK_TITLE_RE = re.compile(r"^Плейлист(?:\s+\d+)?$")
     SAME_PLAYLIST_JACCARD = 0.8   # доля общих треков, при которой это один плейлист
@@ -813,25 +812,13 @@ class ContentTree:
 
     # ---------- настройки «Текущего плейлиста» ----------
 
-    def configure_current(
-        self,
-        max_folders: Optional[int] = None,
-        skip_artist_repeats: Optional[int] = None,
-        skip_same_album: Optional[bool] = None,
-    ) -> int:
+    def configure_current(self, max_folders: Optional[int] = None) -> int:
         """Применить настройки. Возвращает, сколько папок убрано из-за нового лимита."""
         if max_folders is not None:
             try:
                 self.current_max_folders = max(1, min(int(max_folders), 1000))
             except (TypeError, ValueError):
                 pass
-        if skip_artist_repeats is not None:
-            try:
-                self.current_skip_artist_repeats = max(0, min(int(skip_artist_repeats), 1000))
-            except (TypeError, ValueError):
-                pass
-        if skip_same_album is not None:
-            self.current_skip_same_album = bool(skip_same_album)
         return self._enforce_current_limit()
 
     def _forget_folder_state(self, key: str, fid: str) -> None:
@@ -864,36 +851,6 @@ class ContentTree:
             self.bump_update_id()
             log.info("current: лимит %d папок — удалено старых: %d", limit, removed)
         return removed
-
-    def _current_skip_reason(self, tracks: List[dict]) -> str:
-        """Причина, по которой список НЕ надо запоминать в «Текущем плейлисте» ('' — запоминать).
-
-        1) один исполнитель встречается >= current_skip_artist_repeats раз (страница артиста,
-           «лучшее у исполнителя» и т.п.);
-        2) у всех треков одинаковый ALBUM (это альбом целиком). Если альбома в тегах нет
-           (хотя бы у одного трека) — список сохраняется.
-        """
-        if not tracks:
-            return ""
-        n = int(self.current_skip_artist_repeats or 0)
-        if n > 0:
-            counts: Dict[str, int] = {}
-            shown: Dict[str, str] = {}
-            for t in tracks:
-                a = (t.get("artist") or "").strip()
-                if a:
-                    k = a.casefold()
-                    counts[k] = counts.get(k, 0) + 1
-                    shown.setdefault(k, a)
-            if counts:
-                k, c = max(counts.items(), key=lambda kv: kv[1])
-                if c >= n:
-                    return f"исполнитель «{shown[k]}» встречается {c} раз (порог {n})"
-        if self.current_skip_same_album and len(tracks) >= 2:
-            albums = [(t.get("album") or "").strip().casefold() for t in tracks]
-            if all(albums) and len(set(albums)) == 1:
-                return f"у всех треков один альбом «{(tracks[0].get('album') or '').strip()}»"
-        return ""
 
     # ---------- управление из веб-панели ----------
 
@@ -984,33 +941,33 @@ class ContentTree:
         return restored
 
     def _promote_browsed(self, service: str, track_oid: str, client_ip: str = "") -> Optional[str]:
-        """При play: если трек из последнего browse — сохранить подборку в историю.
-
-        Возвращает "skip", если играют из списка, который по правилам не запоминаем.
-        """
+        """При play: «Текущий плейлист» сам больше НЕ пополняется — пользователь сохраняет список
+        кнопкой в каталоге (см. save_current_playlist). Здесь только обновляем «Последние
+        плейлисты» (отдельная вкладка), позицию уже сохранённых папок двигает advance_current."""
         service = self._svc_key(service)
         key = self._current_key(service, client_ip or None)
         with self._current_lock:
             browsed = self._last_browsed.get(key) or self._last_browsed.get(service)
             if not browsed:
                 self._recent_from_history(key, service, track_oid)
-                return
+                return None
             tracks = browsed.get("tracks") or []
             if not any(t.get("oid") == track_oid for t in tracks):
                 self._recent_from_history(key, service, track_oid)
-                return
-            title = browsed.get("title") or "Плейлист"
-            src = browsed.get("src") or ""
-            self._remember_recent(key, title, src, tracks)
-            fid = self._folder_id(title, tracks)
+                return None
+            self._remember_recent(key, browsed.get("title") or "Плейлист", browsed.get("src") or "", tracks)
+        return None
+
+    def _store_current_folder(self, key: str, title: str, tracks: List[dict], start: Optional[int],
+                              src: str = "", client_ip: str = "") -> str:
+        """Положить список в «Недослушанное» ключа key (новая папка или обновление такой же).
+        start=None — позицию не знаем: у уже сохранённого плейлиста остаётся прежняя, у нового — 0.
+        Возвращает id папки."""
+        title = title or "Плейлист"
+        fid = self._folder_id(title, tracks)
+        new_oids = [t.get("oid") for t in tracks]
+        with self._current_lock:
             folders = list(self._current.get(key) or [])
-            # найти start_index
-            start = 0
-            for i, t in enumerate(tracks):
-                if t.get("oid") == track_oid:
-                    start = i
-                    break
-            new_oids = [t.get("oid") for t in tracks]
             # Все папки, которые на деле тот же плейлист (то же id, тот же состав,
             # то же название или почти тот же состав) — склеиваем в одну.
             matches = [
@@ -1019,26 +976,6 @@ class ContentTree:
                     f.get("title"), [t.get("oid") for t in (f.get("tracks") or [])],
                     title, new_oids)
             ]
-            if not matches:
-                reason = self._current_skip_reason(tracks)
-                if reason:
-                    mark = (key, fid)
-                    if mark not in self._skip_logged:
-                        self._skip_logged.add(mark)
-                        if len(self._skip_logged) > 500:
-                            self._skip_logged.clear()
-                        log.info("current: «%s» не сохраняю — %s", title, reason)
-                    return "skip"
-            if len(matches) == 1:
-                ex = matches[0]
-                if ([t.get("oid") for t in (ex.get("tracks") or [])] == new_oids
-                        and int(ex.get("start_index") or 0) == start
-                        and not (self._is_fallback_title(ex.get("title") or "")
-                                 and not self._is_fallback_title(title))):
-                    # ничего не изменилось — только наверх
-                    self._current[key] = [ex] + [f for f in folders if f is not ex]
-                    self._active_fid[key] = ex.get("id") or fid
-                    return
             keep_id, keep_title = fid, title
             if matches:
                 keep_id = matches[0].get("id") or fid
@@ -1049,6 +986,9 @@ class ContentTree:
                             break
                 if len(matches) > 1:
                     log.info("current: склеено дублей: %d → «%s»", len(matches), keep_title)
+            if start is None:
+                start = int(matches[0].get("start_index") or 0) if matches else 0
+            start = max(0, min(int(start), max(0, len(tracks) - 1)))
             entry = {
                 "id": keep_id,
                 "title": keep_title,
@@ -1073,12 +1013,144 @@ class ContentTree:
             folders = [entry] + [f for f in folders if not any(f is m for m in matches)]
             for dropped in folders[self.current_max_folders:]:
                 self._forget_folder_state(key, dropped.get("id") or "")
-            folders = folders[: self.current_max_folders]
-            self._current[key] = folders
+            self._current[key] = folders[: self.current_max_folders]
             self._active_fid[key] = keep_id
         self._save_current_playlists(key)
-        return None
-        # не bump'аем UpdateID на каждый трек — иначе ресивер дёргается
+        return keep_id
+
+    @staticmethod
+    def current_save_allowed(object_id: str) -> bool:
+        """Можно ли в этом каталоге показывать/принимать «Сохранить, чтобы продолжить».
+        Нельзя: корень, файлы/NAS, радио, сам «Недослушанное»/«Последние», а также волны
+        (Deezer Flow, Моя волна Яндекса, волна KION) — их список подгружается динамически."""
+        oid = (object_id or "").strip()
+        svc, _, rest = oid.partition(":")
+        if not svc or svc in ("0", "files", "file", "radio", "net", "vtuner") or not rest:
+            return False
+        if rest == "current" or rest.startswith("current:") or rest == "recent" or rest.startswith("recent:"):
+            return False
+        if rest.startswith(("flow", "wave")):
+            return False
+        return True
+
+    def save_current_playlist(self, object_id: str, client_ip: str = "", playing_oid: str = "") -> dict:
+        """Кнопка «Сохранить, чтобы продолжить» в каталоге веб-панели.
+
+        Берёт список, который веб-панель только что показала для контейнера object_id
+        (его запоминает set_current_playlist в режиме readonly) и сохраняет его в
+        «Текущий плейлист» площадки. Только по нажатию — автоматически список не сохраняется.
+        Возвращает {"ok": bool, "title", "count", "error"}."""
+        oid = (object_id or "").strip()
+        svc = oid.partition(":")[0]
+        if not self.current_save_allowed(oid):
+            rest0 = oid.partition(":")[2]
+            if rest0 == "current" or rest0.startswith("current:"):
+                return {"ok": False, "error": "Этот список уже в «Недослушанном»"}
+            return {"ok": False, "error": "Из этого каталога сохранять нельзя"}
+        key = self._current_key(svc, client_ip or None)
+        entry = None
+        with self._current_lock:
+            lst = list(self._web_browsed.get(key) or [])
+            entry = next((e for e in lst if e.get("src") == oid and e.get("tracks")), None)
+            if entry is None and lst and lst[0].get("tracks"):
+                entry = lst[0]
+        if entry is None:
+            return {"ok": False, "error": "Список не найден — откройте каталог заново"}
+        return self._save_list(key, entry, oid, client_ip, playing_oid)
+
+    def _save_list(self, key: str, entry: dict, src: str, client_ip: str = "", playing_oid: str = "") -> dict:
+        """Сохранить показанный список (entry: title/tracks/src) в «Недослушанное» ключа key."""
+        tracks = list(entry.get("tracks") or [])
+        title = entry.get("title") or "Плейлист"
+        # Позиция — трек, который играл последним (если он из этого списка): так «Недослушанное»
+        # продолжится с места, где остановились, а не с момента нажатия кнопки. Не знаем — start=None.
+        start = None
+        want = playing_oid or self._last_oid.get(key) or ""
+        if want:
+            for i, t in enumerate(tracks):
+                if t.get("oid") == want:
+                    start = i
+                    break
+        self._store_current_folder(key, title, tracks, start, entry.get("src") or src, client_ip)
+        log.info("current: «%s» сохранён вручную (%d треков, %s)", title, len(tracks), key)
+        return {"ok": True, "title": title, "count": len(tracks)}
+
+    # ---------- пункт «💾 Сохранить, чтобы продолжить» в каталоге ресивера ----------
+    # Ресивер / приложение Onkyo видят его первой папкой в списке треков. Вход в неё = нажатие кнопки:
+    # эмулятор сохраняет список, из которого в неё вошли, а внутри показывает «✔ Сохранено».
+    SAVECUR_PREFIX = "savecur:"
+    SAVECUR_TITLE = "💾 Сохранить, чтобы продолжить"
+
+    def _with_save_button(self, object_id: str, children: List[str]) -> List[str]:
+        """Добавить пункт-кнопку первым в список, где есть треки (кроме волн/Flow, радио, файлов,
+        «Недослушанного» и «Последних»). В вебе и приложении он скрыт при показе, но занимает
+        индекс 0 — нумерация треков у всех одинаковая."""
+        try:
+            if not self.current_save_allowed(object_id):
+                return children
+            if not any(c.lstrip().startswith("<item") for c in children):
+                return children
+            btn = self._container(self.SAVECUR_PREFIX + self._acc_id(object_id), object_id,
+                                  self.SAVECUR_TITLE, 1)
+            return [btn] + list(children)
+        except Exception as e:   # noqa: BLE001
+            log.debug("with_save_button: %s", e)
+            return children
+
+    def save_current_from_receiver(self, src: str) -> dict:
+        """Ресивер вошёл в «💾 Сохранить…» внутри каталога src: сохранить список, который он только что
+        листал. Вызывать внутри контекста аккаунта (после _acc_enter)."""
+        svc = src.partition(":")[0]
+        if not self.current_save_allowed(src):
+            return {"ok": False, "error": "Из этого каталога сохранять нельзя"}
+        key = self._current_key(svc)
+        def _find():
+            with self._current_lock:
+                lb = self._last_browsed.get(key)
+                if lb and lb.get("src") == src and lb.get("tracks"):
+                    return dict(lb)
+            return None
+        entry = _find()
+        if entry is None:
+            # ресивер успел открыть что-то ещё — перечитываем каталог так, как он его видел
+            prev = getattr(self._request_tls, "src_oid", None)
+            self._request_tls.src_oid = src
+            try:
+                self._children_inner(src)
+            finally:
+                self._request_tls.src_oid = prev
+            entry = _find()
+        if entry is None:
+            return {"ok": False, "error": "Список не найден"}
+        return self._save_list(key, entry, src, self._request_client_ip() or "")
+
+    def _browse_savecur(self, object_id: str) -> Tuple[str, int, int]:
+        src_q = object_id[len(self.SAVECUR_PREFIX):]
+        head = (
+            '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+            'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+        )
+        if src_q.startswith("done:"):             # вход в «✔ Сохранено» — просто пусто
+            return head + "</DIDL-Lite>", 0, 0
+        res: dict = {"ok": False, "error": "Не удалось сохранить"}
+        try:
+            if self._is_readonly():
+                res = {"ok": False, "error": "Откройте эту папку на ресивере"}
+            else:
+                scope, src = self._acc_enter(src_q)
+                if scope is not None:
+                    with scope:
+                        res = self.save_current_from_receiver(src)
+        except Exception as e:   # noqa: BLE001
+            log.warning("savecur %s: %s", src_q, e)
+        if res.get("ok"):
+            title = f"✔ Сохранено в «{self.CURRENT_TITLE}»: {res.get('count', 0)} тр."
+        else:
+            title = f"✖ {res.get('error') or 'Не удалось сохранить'}"
+        item = self._container(f"{self.SAVECUR_PREFIX}done:{src_q}", object_id, title, 0)
+        return head + item + "</DIDL-Lite>", 1, 1
 
     # Список «Текущего плейлиста» НЕ подрезается по времени и сам по себе. Играющая папка
     # держит замороженный снимок (с трека, с которого начали слушать), а его начало
@@ -1172,11 +1244,8 @@ class ContentTree:
             self.release_playing(client_ip, except_service=service)
             service = self._svc_key(service)
             key = self._current_key(service, client_ip or None)
-            if self._promote_browsed(service, track_oid, client_ip=client_ip) == "skip":
-                # список не из «запоминаемых» (правила в веб-панели) — но играет уже ОН,
-                # а не прежняя папка: сбрасываем её снимок, чтобы при возврате она подрезалась
-                self._release_playing_if_foreign(service, key, track_oid, client_ip)
-                return
+            self._last_oid[key] = track_oid
+            self._promote_browsed(service, track_oid, client_ip=client_ip)
             need_save = False
             with self._current_lock:
                 folders = self._current.get(key) or self._current.get(service) or []
@@ -1556,13 +1625,14 @@ class ContentTree:
         return match
 
     def peek_queue(self, service: str, track_oid: str, client_ip: str = "", limit: int = 40,
-                   include_current: bool = True) -> dict:
+                   include_current: bool = True, before: int = 0) -> dict:
         """Список этого ресивера, начиная с играющего трека (только чтение).
 
         track_oid — полный oid или «сырой» id трека из потока (yandex: 12345).
         include_current=True — первым идёт сам трек (как каталог на ресивере по «Назад»),
-        иначе только треки после него."""
-        out = {"title": "", "index": -1, "total": 0, "tracks": []}
+        иначе только треки после него. before — сколько уже сыгранных треков показать перед играющим
+        (чтобы к ним можно было вернуться); out["cur"] — позиция играющего в out["tracks"]."""
+        out = {"title": "", "index": -1, "total": 0, "tracks": [], "cur": 0}
         if not service or not track_oid:
             return out
         try:
@@ -1572,8 +1642,9 @@ class ContentTree:
                     for i, t in enumerate(tracks):
                         if match(t):
                             a = i if include_current else i + 1
-                            out.update(title=title, fid=fid, index=i, total=len(tracks),
-                                       tracks=tracks[a:a + max(1, int(limit))])
+                            b = max(0, a - max(0, int(before))) if include_current else a
+                            out.update(title=title, fid=fid, index=i, total=len(tracks), cur=i - b,
+                                       tracks=tracks[b:a + max(1, int(limit))])
                             return out
         except Exception as e:   # noqa: BLE001
             log.debug("peek_queue: %s", e)
@@ -1617,6 +1688,23 @@ class ContentTree:
         except Exception:
             return 0
 
+    CURRENT_IDLE_MIN = 300.0     # сек: не меньше этого «тишины» после старта трека = прослушивание закончено
+
+    def _current_stale(self, ckey: str, fid: str, folder: dict) -> bool:
+        """True, если трек из этой папки давно не стартовал (больше длины трека + запас): папку
+        снова открывают «с нуля», и список надо отдавать с места остановки. Пока трек идёт или
+        ресивер листает папку по ходу воспроизведения — False (снимок не трогаем)."""
+        last = max(float(self._last_play.get(f"{ckey}:{fid}") or 0.0), float(folder.get("updated") or 0.0))
+        if last <= 0:
+            return True
+        dur = 0.0
+        try:
+            tr = (folder.get("tracks") or [])[int(folder.get("start_index") or 0)]
+            dur = float(tr.get("duration") or 0)
+        except Exception:   # noqa: BLE001
+            dur = 0.0
+        return (time.time() - last) > max(self.CURRENT_IDLE_MIN, dur + 120.0)
+
     def _current_children(self, service: str, object_id: str) -> List[str]:
         """Содержимое «Текущий плейлист»: список папок или треки выбранной папки.
 
@@ -1655,22 +1743,42 @@ class ContentTree:
             # прежний снимок, пока папка играет. Подрезанный список он увидит, когда
             # включат другой плейлист или другую площадку (радио, файлы и т.д.).
             ro = self._is_readonly()      # веб-панель только смотрит — состояние ресивера не трогаем
+            req_start = int(getattr(self._request_tls, "start_index", None) or 0)
+            reset_snap = False
             with self._current_lock:
                 ckey = self._current_key(service)
                 if not ro:
                     self._active_fid[ckey] = fid
                     self._last_browsed.pop(ckey, None)
+                # Новый «заход» в папку (список читают с начала, а прошлый трек давно доигран/остановлен):
+                # отдаём список с места остановки (start_index), а не со старого снимка — иначе
+                # «Недослушанное» начиналось бы с момента сохранения или старта прошлого прослушивания.
+                stale = self._current_stale(ckey, fid, folder)
                 tracks = self._frozen_current.get(freeze_key)
+                if tracks is not None and stale and req_start == 0:
+                    tracks = None
+                    if not ro:
+                        self._frozen_current.pop(freeze_key, None)
+                        self._frozen_current_ts.pop(freeze_key, None)
                 if tracks is None:
                     # снимка нет (папка не играет или эмулятор перезапущен): берём с метки
-                    # snap_start (если папка играла) или с текущей позиции
+                    # snap_start (если папка играла недавно) или с текущей позиции
                     all_tracks = list(folder.get("tracks") or [])
                     snap = folder.get("snap_start")
+                    if stale:
+                        snap = None
+                        reset_snap = snap is None and folder.get("snap_start") is not None
                     start = int(snap) if snap is not None else int(folder.get("start_index") or 0)
                     tracks = all_tracks[start:] if start > 0 else all_tracks
                     if not ro:
                         self._frozen_current[freeze_key] = tracks
                         self._frozen_current_ts[freeze_key] = time.time()
+                        if reset_snap:
+                            for f_ in (self._current.get(ckey) or []):
+                                if f_.get("id") == fid:
+                                    f_.pop("snap_start", None)
+            if reset_snap and not ro:
+                self._save_current_playlists(ckey)
             if service == "drivemusic" and not ro:
                 st_ = getattr(self._request_tls, "start_index", None)
                 rc_ = getattr(self._request_tls, "req_count", None)
@@ -1732,17 +1840,11 @@ class ContentTree:
             return 0
 
     def _with_recent_folder(self, service: str, items: List[str]) -> List[str]:
-        """Добавить в корень площадки папку «Последние плейлисты» (после «Текущего плейлиста»)."""
+        """Добавить в корень площадки папку «Последние плейлисты» (в ней же лежит «Недослушанное»)."""
         try:
-            cont = self._container(f"{service}:recent", service, self.RECENT_TITLE,
-                                   self.recent_playlist_count(service))
-            marker = f'<container id="{_esc(self._acc_id(service + ":current"))}"'
-            pos = 0
-            for i, it in enumerate(items):
-                if it.startswith(marker):
-                    pos = i + 1
-                    break
-            return list(items[:pos]) + [cont] + list(items[pos:])
+            n = self.recent_playlist_count(service) + (1 if self.current_playlist_count(service) else 0)
+            cont = self._container(f"{service}:recent", service, self.RECENT_TITLE, n)
+            return [cont] + list(items)
         except Exception as e:
             log.debug("with_recent_folder: %s", e)
             return items
@@ -1776,15 +1878,6 @@ class ContentTree:
                 folders = list(self._recent.get(key) or [])
                 ex = next((f for f in folders if f.get("id") == rid), None)
                 if ex is None:
-                    # те же правила, что и у «Текущего плейлиста»: страницы артистов, альбомы
-                    # «целиком одного исполнителя» и т.п. в историю не берём
-                    # настоящие плейлисты (свои/чужие) помним всегда: повторы исполнителя там норма
-                    is_pl = any(m in src for m in (":pl:", ":likedpl:", ":collection:", ":playlist"))
-                    if not is_pl and not isinstance(tracks, int):
-                        why = self._current_skip_reason(tracks)
-                        if why:
-                            log.info("recent: «%s» не добавляю — %s", title, why)
-                            return
                     folders.insert(0, {"id": rid, "title": title, "src": src,
                                        "count": n, "updated": time.time()})
                     changed = True
@@ -1809,11 +1902,16 @@ class ContentTree:
         self._check_current_perms()
         prefix = f"{service}:recent"
         if object_id == prefix:
-            return [
+            out: List[str] = []
+            n_cur = self.current_playlist_count(service)
+            if n_cur:       # «Недослушанное» — сохранённое кнопкой, чтобы продолжить
+                out.append(self._container(f"{service}:current", prefix, self.CURRENT_TITLE, n_cur))
+            out.extend(
                 self._container(f"{prefix}:{f.get('id')}", prefix, f.get("title") or "Плейлист",
                                 int(f.get("count") or 0))
                 for f in self.list_recent_folders(service)
-            ]
+            )
+            return out
         if not object_id.startswith(prefix + ":"):
             return []
         rid = object_id[len(prefix) + 1:]
@@ -2608,6 +2706,8 @@ class ContentTree:
         self, object_id: str, starting_index: int = 0, requested_count: int = 50
     ) -> Tuple[str, int, int]:
         object_id = object_id or ROOT
+        if object_id.startswith(self.SAVECUR_PREFIX):
+            return self._browse_savecur(object_id)
         # StartingIndex нужен «Текущему плейлисту»: вход в папку (индекс 0) показывает
         # актуальный хвост, а подгрузка следующих страниц — тот же снимок списка.
         self._request_tls.start_index = int(starting_index or 0)
@@ -2739,6 +2839,7 @@ class ContentTree:
                 return self._browse_ya_wave(object_id, starting_index, requested_count)
 
             children = self._children(object_id, starting_index=starting_index)
+            children = self._with_save_button(object_id, children)
             total = len(children)
             if requested_count <= 0:
                 requested_count = total or 1
@@ -3046,7 +3147,7 @@ class ContentTree:
             ]
             if self.files and self.files.roots:
                 items.append(self._container(FILES, ROOT, "Локальные файлы", 0))
-            if self.files and (self.files.roots or self.files.playlist_folders):
+            if self.files and getattr(self.files, "pl_enabled", True) and (self.files.roots or self.files.playlist_folders or getattr(self.files, "pl_emu_dir", None)):
                 items.append(self._container(LOCALPL, ROOT, "Локальные плейлисты", 0))
             if self.netstorage and self.netstorage.storages:
                 items.append(self._container(NET, ROOT, "Сетевые хранилища", len(self.netstorage.storages)))

@@ -337,17 +337,8 @@ def pioneer_body(flash: str = "") -> str:
   <h2>Pioneer (старые модели, {html.escape(_p.PROTOCOL_YEARS)})</h2>
   {head}
   <div style="margin-top:12px">
-  {_row("Питание", _btn("power_on", "⏻ Включить") + _btn("power_off", "⏻ Выключить", "ghost")
-        + _btn("power_toggle", "⏻ Переключить", "ghost") + _btn("status", "⟳ Опросить", "ghost"))}
-  {_row("Громкость",
-       '<span id="vol-btns" class="okctl" style="gap:8px">'
-       + _btn("vol_down", "−") + '<span class="okval" id="pc-vol2">—</span>' + _btn("vol_up", "+")
-       + '</span>'
-       + '<span id="vol-knobw" class="knobw" hidden>'
-       + '<span class="knob" id="vol-knob" role="slider" aria-label="Громкость" tabindex="0"><i></i></span>'
-       + '<span class="muted" style="font-size:12px">крутите</span></span>'
-       + '<button type="button" class="ghost" id="vol-mode" title="Кнопки / крутилка">🎛</button>'
-       + '<span class="muted" id="pc-db"></span>')}
+  {_row("Питание", _btn("power_on", "Включить") + _btn("power_off", "Выключить", "ghost")
+        + _btn("power_toggle", "Переключить", "ghost") + _btn("status", "⟳ Опросить", "ghost"))}
   {voldb_row}
   {_seg("mute", "pc('mute')", "pc('unmute')", "Без звука (Mute)")}
   {input_row}

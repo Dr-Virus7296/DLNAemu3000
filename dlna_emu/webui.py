@@ -15,7 +15,7 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 log = logging.getLogger("dlna_emu.webui")
 
@@ -194,6 +194,45 @@ _THEME_BOOT = (
     "if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();"
 )
 
+def _skin_id() -> str:
+    """Скин, выбранный в этом запросе (cookie dlna-skin); неизвестный/пустой → default."""
+    from . import skins
+    return skins.resolve(getattr(_REQ, "skin", ""), _config_path())
+
+
+def _skin_from_request(handler) -> str:
+    from . import skins
+    try:
+        return skins.skin_from_cookie(handler.headers.get("Cookie") or "")
+    except Exception:
+        return ""
+
+
+def _skin_html_attr(skin: str) -> str:
+    return f' data-skin="{skin}"'
+
+
+def _skin_link(skin: str) -> str:
+    """<link> на CSS скина; для default доп. CSS не нужен."""
+    if not skin or skin == "default":
+        return ""
+    return f'<link rel="stylesheet" id="skin-css" href="/skins/{skin}.css">'
+
+
+def _skin_picker_html(skin: str) -> str:
+    from . import skins
+    try:
+        items = skins.list_skins(_config_path())
+    except Exception:
+        items = [{"id": "default", "name": "Default"}]
+    opts = "".join(
+        '<option value="%s"%s>%s</option>' % (html.escape(i["id"]), " selected" if i["id"] == skin else "",
+                                              html.escape(i["name"]))
+        for i in items)
+    return ('<div class="skin-pick"><label for="skin-sel">Скин</label>'
+            '<select id="skin-sel" title="Оформление панели">' + opts + '</select></div>')
+
+
 _CSS = """
 :root{
   --bg:#050505; --bg2:#0a0a0a; --card:#0e0e0e; --card2:#161616;
@@ -230,8 +269,8 @@ a:hover{text-decoration-color:var(--text)}
 .side{position:fixed;inset:0 auto 0 0;width:var(--side);background:var(--bg);border-right:1px solid var(--line);
   display:flex;flex-direction:column;padding:18px 14px 14px;z-index:30;overflow-y:auto;transition:transform .25s ease}
 .brand{display:flex;align-items:center;gap:12px;padding:4px 8px 22px}
-.mark{width:38px;height:38px;border-radius:11px;background:var(--acc);color:var(--acc-fg);display:grid;place-items:center;flex:none}
-.mark svg{width:22px;height:22px}
+.mark{width:42px;height:42px;border-radius:12px;flex:none;line-height:0;box-shadow:0 0 0 1px rgba(128,128,128,.25)}
+.mark svg{width:100%;height:100%;display:block;border-radius:12px}
 .bname{font-weight:700;font-size:17px;letter-spacing:-.02em;line-height:1.1}
 .bsub{font-family:var(--mono);font-size:10px;letter-spacing:.14em;color:var(--muted);margin-top:3px;text-transform:uppercase}
 .navgrp{font-family:var(--mono);font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);padding:16px 12px 6px}
@@ -252,6 +291,9 @@ a:hover{text-decoration-color:var(--text)}
   display:flex;align-items:center;justify-content:center;gap:6px;font-family:inherit}
 .tgl button:hover{color:var(--text);border-color:var(--line2)}
 .tgl svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.skin-pick{display:flex;align-items:center;gap:8px}
+.skin-pick label{margin:0;flex:none;font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase}
+.skin-pick select{padding:7px 10px;font-size:12.5px}
 .wrap{margin-left:var(--side);min-height:100vh}
 .topbar{display:none;position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);
   border-bottom:1px solid var(--line);padding:10px 14px;align-items:center;gap:12px}
@@ -370,6 +412,10 @@ button.small,.btn.small{padding:6px 12px;font-size:12.5px;border-radius:8px}
 .badge{white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:600;font-family:var(--mono);letter-spacing:.04em}
 .badge.ok{background:var(--acc);color:var(--acc-fg)}
 .badge.off{background:transparent;color:var(--muted);border:1px dashed var(--line2)}
+.badge.err{background:#d93a3a;color:#fff;border:1px solid #ff8a8a;cursor:help}
+.flash.err.auth-banner{border-left:5px solid #d93a3a;background:rgba(217,58,58,.14)}
+.auth-banner::before{display:none}
+.auth-banner b{color:#ff6b6b}
 .flash{background:var(--ok-bg);color:var(--text);border:1px solid var(--line2);border-left:3px solid var(--acc);padding:12px 16px;border-radius:12px;margin-bottom:18px}
 .flash.err{background:var(--err-bg);border-left-style:double;border-left-width:5px}
 .flash.err::before{content:"! ";font-weight:800}
@@ -394,7 +440,7 @@ table.pl-table td.pl-path code{display:block;max-width:260px;overflow:hidden;tex
 code{background:var(--card2);border:1px solid var(--line);padding:1px 7px;border-radius:6px;font-size:12px;font-family:var(--mono)}
 hr{border:0;border-top:1px solid var(--line);margin:18px 0}
 details>summary{cursor:pointer}
-.logs{background:var(--bg2);font-family:var(--mono);font-size:12px;line-height:1.55;padding:14px;border-radius:12px;height:62vh;overflow-y:auto;
+.logs{background:var(--bg2);font-family:var(--mono);font-size:12px;line-height:1.55;padding:14px;border-radius:12px;height:62vh;min-height:320px;overflow-y:auto;
   white-space:pre-wrap;word-break:break-word;color:var(--text2);border:1px solid var(--line)}
 .logs .lvl-ERROR,.logs .lvl-STDERR{color:var(--acc-fg);background:var(--acc);font-weight:700;padding:0 4px;border-radius:3px}
 .logs .lvl-WARNING{color:var(--text);font-weight:600;text-decoration:underline;text-decoration-style:dotted}
@@ -544,7 +590,24 @@ _ICONS = {
     "denon": '<path d="M4 8h16v8H4z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/><path d="M2 12h2M20 12h2"/>',
     "browse": '<path d="M3 7h18M3 12h18M3 17h12"/>',
     "player": '<circle cx="12" cy="12" r="9"/><path d="M10 8.6l5.4 3.4-5.4 3.4z"/>',
+    "listen": '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/>',
 }
+
+_RX_TITLES = {"onkyo": "Onkyo", "yamaha": "Yamaha", "pioneer": "Pioneer", "denon": "Denon / Marantz"}
+
+
+def _rx_label(brand: str) -> str:
+    """Название вкладки ресивера: марка + модель, если ресивер уже найден."""
+    name = _RX_TITLES.get(brand, brand)
+    try:
+        act = getattr(_rx_module(brand).manager, "active", None)
+        model = str(getattr(act, "model", "") or "").strip() if act else ""
+        if model and model.lower() not in name.lower():
+            name = f"{name} {model}"
+    except Exception:   # noqa: BLE001
+        pass
+    return name
+
 
 _NAV = [
     ("Обзор", [("status", "/", "Статус")]),
@@ -555,9 +618,8 @@ _NAV = [
         ("favorites", "/favorites", "Избранное"),
         ("current", "/current", "Текущие плейлисты"),
     ]),
-    ("Ресивер", [("player", "/player", "Воспроизведение"), ("onkyo", "/onkyo", "Onkyo / eISCP"),
-                 ("yamaha", "/yamaha", "Yamaha / YXC"), ("pioneer", "/pioneer", "Pioneer (старые)"),
-                 ("denon", "/denon", "Denon / Marantz")]),
+    # «Воспроизведение»: «Этот браузер» — всегда; по вкладке на каждый включённый ресивер (собираются в _page)
+    ("Воспроизведение", [("listen", "/listen", "Этот браузер"), ("player", "/player", "Ресивер")]),
     ("Система", [("settings", "/settings", "Настройки"), ("logs", "/logs", "Консоль")]),
 ]
 
@@ -566,8 +628,32 @@ _EYEBROW = {
     "stats": "Музыка", "radiohist": "Музыка", "usb": "Источники", "search": "Источники",
     "favorites": "Библиотека", "current": "Библиотека", "logs": "Система",
     "onkyo": "Ресивер", "yamaha": "Ресивер", "pioneer": "Ресивер", "denon": "Ресивер", "browse": "Ресивер",
-    "player": "Ресивер",
+    "player": "Воспроизведение", "listen": "Воспроизведение",
 }
+
+# Самым первым скриптом страницы: запросы адресуем ресиверу открытой вкладки (?rx=<марка>) ещё до того, как
+# скрипты страницы начнут опрос (иначе первый опрос плеера уходил «ресиверу по умолчанию» и мелькал чужой трек).
+_RX_BOOT = r"""
+(function(){
+  var of=window.fetch&&window.fetch.bind(window);if(!of)return;
+  function brand(){
+    if(window.PAGE_RX)return window.PAGE_RX;
+    var v='';try{v=localStorage.getItem('dlna-out')||'';}catch(e){}
+    return v.indexOf('rx:')===0?v.slice(3):'';
+  }
+  window.fetch=function(i,o){
+    try{
+      var b=brand();
+      if(b&&typeof i==='string'){
+        var u=new URL(i,location.href);
+        if(u.origin===location.origin&&!/^\/(app|skins|stream|cover|static)\//.test(u.pathname)&&!u.searchParams.has('rx')){
+          u.searchParams.set('rx',b);i=u.pathname+u.search+u.hash;}
+      }
+    }catch(e){}
+    return of(i,o);
+  };
+})();
+"""
 
 _PAGE_JS = """
 (function(){
@@ -583,6 +669,11 @@ _PAGE_JS = """
   var d=$('th-dark'),l=$('th-light');
   if(d)d.onclick=function(){theme('dark');};
   if(l)l.onclick=function(){theme('light');};
+  var sk=$('skin-sel');
+  if(sk)sk.onchange=function(){
+    try{document.cookie='dlna-skin='+encodeURIComponent(sk.value)+'; path=/; max-age=31536000; SameSite=Lax';}catch(e){}
+    location.reload();
+  };
 })();
 """
 
@@ -599,6 +690,14 @@ body.rx-on .rx-only{display:inline-block !important}
   font-size:13.5px;line-height:1.35;overflow-wrap:anywhere}
 .rx-toast.err{border-color:#b4443c}
 .rx-toast small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.rx-dlq{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px}
+.rx-dlq-box{background:var(--card2);border:1px solid var(--line2);border-radius:14px;box-shadow:var(--shadow);padding:16px;width:min(420px,100%);display:flex;flex-direction:column;gap:10px}
+.rx-dlq-h{font-size:16px;font-weight:600}
+.rx-dlq-s{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.rx-dlq-o{display:block;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);color:var(--text);border-radius:12px;padding:12px 14px;cursor:pointer;font-size:14px}
+.rx-dlq-o:hover{border-color:var(--acc)}
+.rx-dlq-o small{display:block;color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
+.rx-dlq-c{align-self:flex-end}
 """
 
 _RX_JS = r"""
@@ -657,13 +756,73 @@ _RX_JS = r"""
       if(!left&&timer){clearInterval(timer);timer=null;}
     }).catch(function(){});
   }
-  window.rxDownload=function(p){
+  function rxToServer(p){
     fetch('/download',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},body:form(p)})
       .then(function(r){return r.json();}).then(function(d){
         if(d&&d.ok){mine[d.job]=1;toast(d.job,'⏳ В очереди: '+(p.title||p.label||''),'','',0);
           if(!timer){timer=setInterval(pollJobs,1500);} pollJobs();}
         else toast('dl','Не удалось начать загрузку',(d&&d.error)||'','err',9000);
       }).catch(function(x){toast('dl','Нет связи с сервером',String(x),'err',6000);});
+  }
+  /* ⬇ на этот компьютер: файл идёт прямо в браузер (через сервер, без временных файлов).
+     Есть «Сохранить как…» (Chrome/Edge, https или localhost) — спрашиваем, куда; иначе обычная загрузка браузера. */
+  function rxToPc(p){
+    var url='/download/file?'+form({site:p.site,id:p.id,artist:p.artist||'',title:p.title||'',album:p.album||'',fmt:p.fmt||'',page_url:p.page_url||''});
+    var label=p.title||p.id||'';
+    function viaLink(){
+      var a=document.createElement('a'); a.href=url; a.download=''; a.style.display='none';
+      document.body.appendChild(a); a.click(); setTimeout(function(){if(a.parentNode)a.parentNode.removeChild(a);},1500);
+      toast('pc','⬇ Скачивание на этот компьютер: '+label,'Файл сохранится так, как настроено в браузере','',7000);
+    }
+    if(!window.showSaveFilePicker||!window.isSecureContext||!window.AbortController){viaLink();return;}
+    var ctl=new AbortController();
+    toast('pc','⏳ Готовлю файл: '+label,'','',0);
+    fetch(url,{signal:ctl.signal}).then(function(r){
+      if(!r.ok)return r.json().catch(function(){return {};}).then(function(d){throw new Error((d&&d.error)||('HTTP '+r.status));});
+      var xn=r.headers.get('X-File-Name'), fn='';
+      try{fn=xn?decodeURIComponent(xn):'';}catch(x){fn='';}
+      if(!fn)fn=((p.artist?p.artist+' - ':'')+(label||'track')).replace(/[\\\/:*?"<>|]+/g,'_')+'.mp3';
+      return window.showSaveFilePicker({suggestedName:fn}).then(function(h){return h.createWritable();}).then(function(w){
+        toast('pc','⬇ Сохраняю: '+fn,'','',0);
+        return r.body.pipeTo(w);
+      }).then(function(){toast('pc','✔ Сохранено: '+fn,'','',8000);});
+    }).catch(function(e){
+      if(e&&e.name==='SecurityError'){ctl.abort();viaLink();return;}   // браузер счёл, что клик был слишком давно
+      if(e&&e.name==='AbortError'){ctl.abort();toast('pc','Сохранение отменено','','',3000);return;}
+      toast('pc','Не удалось скачать',(e&&e.message)||String(e),'err',9000);
+    });
+  }
+  /* выбор для одного трека, когда на сервере задана папка загрузок */
+  function rxAsk(p,dir){
+    var old=document.getElementById('rx-dlq'); if(old&&old.parentNode)old.parentNode.removeChild(old);
+    var ov=document.createElement('div'); ov.id='rx-dlq'; ov.className='rx-dlq';
+    var box=document.createElement('div'); box.className='rx-dlq-box'; ov.appendChild(box);
+    function txt(cls,t){var e=document.createElement('div');e.className=cls;e.textContent=t;return e;}
+    function close(){if(ov.parentNode)ov.parentNode.removeChild(ov);document.removeEventListener('keydown',esc);}
+    function esc(e){if(e.key==='Escape')close();}
+    function opt(title,sub,fn){
+      var b=document.createElement('button'); b.type='button'; b.className='rx-dlq-o';
+      var t=document.createElement('b'); t.textContent=title; var s=document.createElement('small'); s.textContent=sub;
+      b.appendChild(t); b.appendChild(s); b.addEventListener('click',function(){close();fn();}); return b;
+    }
+    box.appendChild(txt('rx-dlq-h','Скачать трек'));
+    box.appendChild(txt('rx-dlq-s',[p.artist,p.title].filter(Boolean).join(' — ')));
+    box.appendChild(opt('На этот компьютер','Сохранить файл через браузер',function(){rxToPc(p);}));
+    box.appendChild(opt('В хранилище сервера',dir||'Папка из Настройки → Загрузки',function(){rxToServer(p);}));
+    var c=document.createElement('button'); c.type='button'; c.className='small ghost rx-dlq-c'; c.textContent='Отмена'; c.addEventListener('click',close);
+    box.appendChild(c);
+    ov.addEventListener('click',function(e){if(e.target===ov)close();});
+    document.addEventListener('keydown',esc);
+    document.body.appendChild(ov);
+  }
+  window.rxDownload=function(p){
+    var single=(p.kind||'track')==='track'&&p.site!=='akniga';
+    fetch('/api/download/jobs',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      var on=!!(d&&d.enabled);
+      if(single){ if(on)rxAsk(p,d.dir||''); else rxToPc(p); }
+      else if(on)rxToServer(p);
+      else toast('dl','Не удалось начать загрузку','Альбомы, плейлисты и книги скачиваются в хранилище сервера: укажите папку в Настройки → Загрузки','err',9000);
+    }).catch(function(x){toast('dl','Нет связи с сервером',String(x),'err',6000);});
   };
   document.addEventListener('click',function(e){
     var b=e.target.closest&&e.target.closest('[data-dl]'); if(!b||b.disabled)return;
@@ -692,6 +851,8 @@ body.embed{background:var(--card);min-height:0}
 body.embed main{max-width:none;margin:0;padding:16px 18px 28px}
 body.embed .card{background:transparent;border:0;box-shadow:none;padding:0;border-radius:0}
 body.embed .b-wrap{max-width:none}
+/* консоль в приложении: высота в vh в WebView схлопывается до одной строки — задаём в px */
+body.embed .logs{height:480px;min-height:320px;padding:10px;font-size:11.5px}
 """
 
 
@@ -706,22 +867,31 @@ _EMBED_LOADING_JS = ("<script>(function(){var s=false;function go(){if(s)return;
                      "window.addEventListener('pageshow',function(){s=false;});})();</script>")
 
 
+from .local_web import page_parts as _lw_parts   # «Этот браузер»: переключатель, плеер, перехват ▶
+_LW = _lw_parts()
+
+
 def _embed_doc(title: str, body: str, flash_html: str, flash: str) -> bytes:
     """Каталог внутри вкладки «Каталоги» страницы «Воспроизведение»: без меню, шапки и нижнего плеера."""
     # после успешного ▶ сообщаем родительской странице — пусть сразу обновит «что играет»
     notify = ("<script>try{parent.postMessage('rx-played',location.origin);}catch(e){}</script>"
               if (flash or "").startswith("▶") else "")
+    _skin = _skin_id()
     doc = f"""<!DOCTYPE html>
-<html lang="ru" data-theme="dark">
+<html lang="ru" data-theme="dark"{_skin_html_attr(_skin)}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
+<link rel="icon" href="{_LOGO_FAVICON}">
 <title>{html.escape(title)}</title>
 <script>{_THEME_BOOT}</script>
-<style>{_CSS}{_EMBED_CSS}</style>
+<script>{_RX_BOOT}</script>
+<style>{_CSS}{_EMBED_CSS}{_LW["css"]}</style>
+{_skin_link(_skin)}
 </head>
 <body class="embed">
+<script>{_LW["js"]}</script>
 <main>{flash_html}{body}</main>
 {notify}
 {_EMBED_LOADING_JS}
@@ -742,14 +912,30 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
         flash_html = f'<div class="{cls}">{html.escape(flash)}</div>'
     else:
         flash_html = ""
+    try:                                          # токен площадки не работает — видно на любой странице
+        from . import auth_watch
+        flash_html = auth_watch.banner_html() + flash_html
+    except Exception:   # noqa: BLE001
+        log.debug("auth banner", exc_info=True)
 
-    if embed:
+    if embed or getattr(_REQ, "app_embed", False):
         return _embed_doc(title, body, flash_html, flash)
 
     nav_html = []
     rx_online = _receiver_online()
     eiscp_on = _eiscp_enabled()
     for grp, items in _NAV:
+        if any(it[0] == "player" for it in items):
+            # вкладка на каждый включённый ресивер: там играет и управляется только он
+            exp = []
+            for it in items:
+                if it[0] != "player":
+                    exp.append(it)
+                    continue
+                for b in _BRANDS:
+                    if _brand_on(b):
+                        exp.append(("player:" + b, "/player?rx=" + b, _rx_label(b)))
+            items = exp
         vis = [it for it in items
                if not (it[0] == "player" and not eiscp_on)               # «Воспроизведение» — только при включённом управлении
                and not (it[0] == "onkyo" and not _brand_on("onkyo"))      # разделы ресивера — только если марка включена
@@ -760,8 +946,10 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
             continue
         nav_html.append(f'<div class="navgrp">{html.escape(grp)}</div>')
         for key, href, label in vis:
-            on = " active" if active == key else ""
-            nav_html.append(f'<a class="nav{on}" href="{href}">{_svg(key)}<span>{html.escape(label)}</span></a>')
+            # страница настроек ресивера (⚙ на его плеере) подсвечивает вкладку этого ресивера
+            on = " active" if (active == key or key == "player:" + active) else ""
+            ico = _svg("player" if key.startswith("player") else key)
+            nav_html.append(f'<a class="nav{on}" href="{href}">{ico}<span>{html.escape(label)}</span></a>')
     nav_s = "".join(nav_html)
 
     try:
@@ -773,10 +961,13 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
     except Exception:
         announce, dlna_port, srv_name = "", 8200, "DLNA-emu"
     srv_addr = f"{announce}:{dlna_port}" if announce else f":{dlna_port}"
-    eyebrow = _EYEBROW.get(active, "DLNA emu 3000")
+    eyebrow = _EYEBROW.get(active.split(":")[0], "DLNA emu 3000")
+
+    _skin = _skin_id()
+    skin_pick_html = _skin_picker_html(_skin)
 
     player_html = ""
-    if eiscp_on and active != "player":
+    if eiscp_on and not active.startswith("player") and active != "listen":
         player_html = (
             '<div class="player" id="rx-player" style="display:' + ('flex' if rx_online else 'none') + '">'
             '<img class="np-art color-img" id="np-art" alt="" width="48" height="48" '
@@ -806,20 +997,23 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
         # hide placeholder tile when art loads — handled in JS partially
 
     doc = f"""<!DOCTYPE html>
-<html lang="ru" data-theme="dark">
+<html lang="ru" data-theme="dark"{_skin_html_attr(_skin)}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
+<link rel="icon" href="{_LOGO_FAVICON}">
 <title>{html.escape(title)} — DLNA emu 3000</title>
 <script>{_THEME_BOOT}</script>
-<style>{_CSS}</style>
+<script>{_RX_BOOT}</script>
+<style>{_CSS}{_LW["css"]}</style>
+{_skin_link(_skin)}
 </head>
 <body class="{'rx-on' if rx_online else ''}">
 <aside class="side" id="side">
   <div class="brand">
-    <div class="mark"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="10" width="3.2" height="4" rx="1.6"/><rect x="8.2" y="6" width="3.2" height="12" rx="1.6"/><rect x="13.4" y="3" width="3.2" height="18" rx="1.6"/><rect x="18.6" y="8" width="2.4" height="8" rx="1.2"/></svg></div>
-    <div><div class="bname">DLNA emu 3000</div><div class="bsub">media server</div></div>
+    <div class="mark">{_LOGO_SVG}</div>
+    <div><div class="bname">DLNA emu 3000</div><div class="bsub">DLNA → online</div></div>
   </div>
   <nav>{nav_s}</nav>
   <div class="side-foot">
@@ -828,6 +1022,8 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
       <button type="button" class="ghost" id="th-dark" title="Тёмная тема"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z"/></svg>Тёмная</button>
       <button type="button" class="ghost" id="th-light" title="Светлая тема"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Светлая</button>
     </div>
+    {skin_pick_html}
+    {_LW["switch"]}
   </div>
 </aside>
 <div class="scrim" id="scrim"></div>
@@ -844,6 +1040,8 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
 </div>
 
 {player_html}
+{_LW["bar"]}
+<script>{_LW["js"]}</script>
 <script>{_PAGE_JS}</script>
 <script>{_RX_JS}</script>
 <script>
@@ -1385,7 +1583,7 @@ def _dl_ctl(payload: dict, what: Optional[list] = None) -> str:
     site = payload.get("site", "")
     fm = formats_for(site, _STATE.get(site))
     on = _dl_enabled()
-    dis_attr = "" if on else " disabled"
+    dis_attr = ""   # без папки на сервере трек всё равно качается на компьютер
     sel = ""
     if what and len(what) > 1:
         sel += ('<select class="dl-what" title="Что скачать"' + dis_attr + ">"
@@ -1396,7 +1594,7 @@ def _dl_ctl(payload: dict, what: Optional[list] = None) -> str:
                 + "".join(f'<option value="{html.escape(f["id"])}">{html.escape(f["label"])}</option>' for f in fm)
                 + "</select>")
     label = "⬇ Книга" if payload.get("kind") == "book" else "⬇ Скачать"
-    dis = "" if on else ' disabled title="Укажите папку в Настройки → Загрузки"'
+    dis = ""
     data = html.escape(json.dumps(payload, ensure_ascii=False), quote=True)
     return (f'<span class="dl-ctl">{sel}<button type="button" class="small ghost" data-dl="{data}"{dis}>{label}</button></span>')
 
@@ -1440,7 +1638,7 @@ def _inject_rx_buttons(body: str) -> str:
                 d[nm.group(1)] = html.unescape(vl.group(1)) if vl else ""
         stype, site = d.get("type", ""), (d.get("site") or "").lower()
         extra = ""
-        if rx_on and stype in ("artist", "album", "track"):
+        if stype in ("artist", "album", "track"):   # без ресивера кнопка видна в режиме «Этот браузер»
             extra += ('<form method="POST" action="/search/play" class="rx-only rx-play" style="display:inline;margin:0">'
                       + "".join(inputs)
                       + '<button type="submit" class="small acc" title="Воспроизвести на ресивере">▶ Играть</button></form>')
@@ -1808,7 +2006,10 @@ def _play_net_track(key: str) -> dict:
 
 
 def _queue_for_host(host: str) -> dict:
-    """«Далее»: список, который играет этот ресивер с нашего сервера, начиная с текущего трека."""
+    """«Далее»: список, который играет этот ресивер с нашего сервера. У плейлистов и альбомов площадок перед
+    играющим — до 50 уже сыгранных треков (раньше список начинался с текущего, и к предыдущим было не
+    вернуться). «Недослушанное» — как прежде, с играющего трека (там прослушанное подрезается). Только чтение:
+    Flow / волны идут своими потоками и в эти списки не попадают."""
     try:
         from .server import get_active_clients, _cover_for
         tree = _STATE.get("tree")
@@ -1823,7 +2024,12 @@ def _queue_for_host(host: str) -> dict:
             r = _folder_queue(tree, cl, svc)
             if r:
                 return r
-        q = tree.peek_queue(svc, cl["track_id"], host, limit=40, include_current=True)
+        q = tree.peek_queue(svc, cl["track_id"], host, limit=40, include_current=True, before=50)
+        if q.get("fid"):
+            # список из «Недослушанного» (папка «:current:<fid>»): там прослушанное подрезается — как и раньше,
+            # показываем с играющего трека. Уже сыгранные — только у обычных плейлистов/альбомов площадок.
+            c0 = int(q.get("cur") or 0)
+            q = dict(q, tracks=list(q.get("tracks") or [])[c0:], cur=0)
         if not q.get("tracks"):
             # список не нашли — показываем хотя бы играющий трек, чтобы вкладка не была пустой с ошибкой
             cur = {"oid": "", "title": cl.get("title") or "", "artist": "", "album": "", "duration": 0}
@@ -1839,7 +2045,7 @@ def _queue_for_host(host: str) -> dict:
                 "title": t.get("title") or "", "artist": t.get("artist") or "",
                 "album": t.get("album") or "", "duration": t.get("duration") or 0,
                 "cover": _dlna_cover_url(rel) if rel else "",
-                "current": n == 0,
+                "current": n == int(q.get("cur") or 0),
             }
             if oid and svc != "radio":
                 it["key"] = f"svc|{svc}|{q.get('fid') or ''}|{oid}"
@@ -1865,12 +2071,58 @@ def _norm_title(t: str) -> str:
 
 
 def _untranslit(d):
-    """Ресивер сообщает название уже в транслите — в веб-панели показываем оригинал."""
+    """Ресивер сообщает название уже в транслите — в веб-панели и приложении показываем оригинал.
+
+    1) по карте «что мы транслитерировали» (translit.restore); 2) если трек идёт с нашего сервера — по тому, что
+    сервер прямо сейчас отдаёт этому ресиверу: транслит его названия совпал с тем, что показывает ресивер, —
+    значит это он, берём оригинал. Второе спасает после перезапуска сервера (карта пуста), при вытеснении из
+    карты длинными каталогами и при расхождении в экранировании (&amp; в DIDL против & на экране ресивера)."""
     try:
         from . import translit as _tl
-        return _tl.restore_obj(d)
+        d = _tl.restore_obj(d)
     except Exception:
+        pass
+    try:
+        return _restore_from_server(d)
+    except Exception:   # noqa: BLE001
+        log.debug("untranslit: server", exc_info=True)
         return d
+
+
+_CYR_ANY = re.compile(r"[\u0400-\u04FF]")
+
+
+def _restore_from_server(d):
+    if not isinstance(d, dict) or not d.get("online") or d.get("other_input"):
+        return d
+    host = d.get("host") or ""
+    title = d.get("title") or ""
+    if not host or not title or _CYR_ANY.search(title):
+        return d
+    from .server import get_active_clients
+    from .translit import _translit_core
+    cl = next((c for c in get_active_clients() if c.get("ip") == host), None)
+    label = (cl or {}).get("title") or ""
+    if not label or not _CYR_ANY.search(label):
+        return d
+    art, sep, tit = label.partition(" \u2014 ")
+    if not sep:
+        art, tit = "", label
+
+    def same(shown: str, orig: str) -> bool:
+        a, b = _norm_title(shown), _norm_title(_translit_core(orig))
+        # совпало целиком или ресивер обрезал длинное название дисплеем
+        return len(a) >= 3 and (a == b or (len(a) >= 8 and b.startswith(a)))
+
+    if tit and same(title, tit):
+        d = dict(d)
+        d["title"] = tit
+        if art and d.get("artist") and same(d["artist"], art):
+            d["artist"] = art
+    elif same(title, label):
+        d = dict(d)
+        d["title"] = label
+    return d
 
 
 # Последний «снимок» ответа /api/nowplaying. Страница «Воспроизведение» кладёт его в HTML и рисуется мгновенно,
@@ -1882,14 +2134,14 @@ _NP_CACHE_MAX_AGE = 30.0
 def _np_remember(d: dict) -> None:
     try:
         if d and d.get("online") and not d.get("busy") and d.get("title"):
-            _NP_CACHE["d"], _NP_CACHE["t"] = dict(d), time.time()
+            _NP_CACHE[_rx_brand()] = (dict(d), time.time())   # у каждого ресивера — свой снимок
     except Exception:
         pass
 
 
 def _np_snapshot() -> dict | None:
     """Свежий снимок для первой отрисовки; позиция трека сдвинута на прошедшее время, если он играл."""
-    d, t = _NP_CACHE.get("d"), float(_NP_CACHE.get("t") or 0.0)
+    d, t = _NP_CACHE.get(_rx_brand()) or (None, 0.0)
     age = time.time() - t
     if not d or age > _NP_CACHE_MAX_AGE:
         return None
@@ -2919,10 +3171,19 @@ def _status_body() -> str:
     n_ya_saved = len(tree.ya_saved_searches()) if (tree and hasattr(tree, "ya_saved_searches")) else 0
     n_zv_saved = len(tree.zv_saved_searches()) if (tree and hasattr(tree, "zv_saved_searches")) else 0
 
+    from . import auth_watch
+
+    def _auth_fail(site: str) -> str:
+        """Карточка площадки: «вход не удался», если фоновая проверка токена не прошла."""
+        if auth_watch.state(site) != "fail":
+            return ""
+        err = next((p["error"] for p in auth_watch.problems() if p["site"] == site), "")
+        return f'<span class="badge err" title="{html.escape(err)}">вход не удался</span>'
+
     ki_cli = _STATE.get("kion")
     n_kion_saved = len(tree.kion_saved_searches()) if (tree and hasattr(tree, "kion_saved_searches")) else 0
     kion_cfg = cfg.get("kion") or {}
-    kion_badge = (
+    kion_badge = _auth_fail("kion") or (
         '<span class="badge ok">вход OK</span>'
         if (ki_cli and ki_cli.enabled and getattr(ki_cli, "_account_ok", None))
         else (
@@ -2934,7 +3195,7 @@ def _status_body() -> str:
     n_ak_saved = len(tree.ak_saved_books()) if (tree and hasattr(tree, "ak_saved_books")) else 0
     n_ak_fav = len(tree.ak_favorites()) if (tree and hasattr(tree, "ak_favorites")) else 0
     dz_on = bool(deezer_cli and deezer_cli.enabled and getattr(deezer_cli, "_api_token", None))
-    dz_badge = '<span class="badge ok">вход OK</span>' if dz_on else (
+    dz_badge = _auth_fail("deezer") or ('<span class="badge ok">вход OK</span>' if dz_on else None) or (
         '<span class="badge ok">ARL задан</span>' if (deezer.get("arl") or "").strip()
         else '<span class="badge off">нет ARL</span>'
     )
@@ -2954,7 +3215,7 @@ def _status_body() -> str:
         )
     )
     ya_cfg = cfg.get("yandex") or {}
-    ya_badge = (
+    ya_badge = _auth_fail("yandex") or (
         '<span class="badge ok">вход OK</span>'
         if (ya_cli and ya_cli.enabled and getattr(ya_cli, "_account_ok", None))
         else (
@@ -2964,7 +3225,7 @@ def _status_body() -> str:
         )
     )
     zv_cfg = cfg.get("zvuk") or {}
-    zv_badge = (
+    zv_badge = _auth_fail("zvuk") or (
         '<span class="badge ok">вход OK</span>'
         if (zv_cli and zv_cli.enabled and getattr(zv_cli, "_account_ok", None))
         else (
@@ -3036,7 +3297,7 @@ def _status_body() -> str:
     <div class="stat-s">плейлистов M3U</div></a>
 </div>
 {_service_card()}
-<div class="card">
+<div class="card{" keep-color" if auth_watch.problems() else ""}">
   <h2>Источники</h2>
   <div class="tiles">{tiles}</div>
   <div class="row">
@@ -3140,6 +3401,14 @@ def _settings_body(flash: str = "") -> str:
     web = cfg.get("web") or {}
     _pio_v = (cfg.get("remote_control") or {}).get("pioneer_max_db")
     pio_max_db = "0" if _pio_v in (None, "") else str(_pio_v)
+    _ok_vs = (cfg.get("remote_control") or {}).get("eiscp_volume_step")
+    ok_vol_step = "0.5" if _ok_vs in (None, "") else str(_ok_vs)
+    _ok_vu = str((cfg.get("remote_control") or {}).get("eiscp_volume_unit") or "auto")
+    ok_vol_unit_opts = "".join(
+        '<option value="%s"%s>%s</option>' % (k, " selected" if k == _ok_vu else "", t) for k, t in (
+            ("auto", "Авто (по данным ресивера)"),
+            ("0.5", "Дисплей ресивера = значение ÷ 2 (шаг 0,5)"),
+            ("1", "Дисплей ресивера = значение (шаг 1)")))
     _den_v = (cfg.get("remote_control") or {}).get("denon_max_db")
     den_max_db = "0" if _den_v in (None, "") else str(_den_v)
     from .pioneer_codes import GENERATIONS as _PG
@@ -3261,6 +3530,14 @@ def _settings_body(flash: str = "") -> str:
       {_chk("rc_eiscp", "Включить", _brand_on("onkyo"))}
       {_chk("rc_eiscp_sync", "Синхронизировать каталоги с ресивером", _sync_flag("sync", "onkyo"))}
       {_chk("rc_eiscp_sync_wait", "Ждать ресивер при открытии папок", _sync_flag("sync_wait", "onkyo"))}
+      <label>Шаг громкости (кнопки −/+ и крутилка)</label>
+      <input name="rc_eiscp_volume_step" type="number" min="0.5" max="10" step="0.5"
+             value="{html.escape(ok_vol_step)}">
+      <label>Шкала громкости ресивера</label>
+      <select name="rc_eiscp_volume_unit">{ok_vol_unit_opts}</select>
+      <p class="muted" style="font-size:12.5px;margin:6px 0">В единицах, как на дисплее ресивера; по умолчанию 0,5.
+      Если громкость в эмуляторе вдвое больше, чем на дисплее ресивера, выберите «÷ 2».
+      Мельче 0,5 ресивер не умеет, а у моделей с шагом 1 шаг будет не меньше 1.</p>
       <details class="settings-spoiler">
         <summary>Подробнее</summary>
         <div class="settings-body">
@@ -3743,7 +4020,7 @@ def _settings_body(flash: str = "") -> str:
   <p class="muted" style="margin-top:4px;font-size:12px">
     Во всех стримингах на ресивере есть папка «🕘 Последние плейлисты» — плейлисты, из которых вы
     включали треки, новые сверху. По умолчанию <code>10</code>, максимум <code>50</code>.
-    В отличие от «* Текущий плейлист», список здесь не сокращается: при входе плейлист заново
+    В отличие от «Недослушанного», список здесь не сокращается: при входе плейлист заново
     запрашивается у стриминга, и вы видите его актуальный состав.
   </p>
   </div>
@@ -3916,6 +4193,24 @@ _USB_JS = r"""
 """
 
 
+def _pl_conf():
+    """(включены, store, папки) из config.yaml → files.playlists / files.playlists_folder."""
+    from .files_lib import parse_playlist_cfg
+    return parse_playlist_cfg(_cfg().get("files") or {})
+
+
+def _pl_emu_dir() -> str:
+    """Папка эмулятора для плейлистов: <каталог config.yaml>/playlists."""
+    return os.path.join(os.path.dirname(os.path.abspath(_config_path())) or ".", "playlists")
+
+
+def _pl_enabled() -> bool:
+    lib = getattr(_STATE.get("tree"), "files", None)
+    if lib is not None:
+        return bool(getattr(lib, "pl_enabled", False))
+    return _pl_conf()[0]
+
+
 def _usb_body(flash: str = "", edit_pid: str = "", new: bool = False) -> str:
     tree = _STATE.get("tree")
     files = getattr(tree, "files", None) if tree is not None else None
@@ -3925,24 +4220,52 @@ def _usb_body(flash: str = "", edit_pid: str = "", new: bool = False) -> str:
         pl_folders = [pl_folders]
     pl_folders_text = "\n".join(str(r) for r in pl_folders if r)
 
+    pl_on, pl_store, pl_dirs = _pl_conf()
+    emu_dir = _pl_emu_dir()
     folder_card = f"""
 <div class="card">
-  <h2>Папка с плейлистами</h2>
-  <form method="POST" action="/usb/folder">
-    <label>playlists_folder — папка с плейлистами .m3u / .m3u8 (строка или список, по одному пути на строку)</label>
-    <textarea name="files_playlists_folder" rows="2"
-              placeholder="/tmp/mnt/6EE7-47CC/playlists">{html.escape(pl_folders_text)}</textarea>
-    <p class="muted" style="margin-top:4px;font-size:12px">
-      Пусто = искать .m3u по всем корням (roots) USB, новые плейлисты сохраняются в <code>&lt;корень&gt;/playlists</code>.
-      Если задана — плейлисты берутся только отсюда (быстрее на больших дисках), а новые сохраняются в первую папку списка.
-      Пример: <code>/tmp/mnt/6EE7-47CC/playlists</code> или <code>D:/music/playlists</code> в Windows.
-      Применяется сразу, без перезапуска.
-    </p>
-    <button type="submit">Сохранить папку</button>
+  <h2>Локальные плейлисты — настройки</h2>
+  <form method="POST" action="/usb/settings" id="pl-set-form">
+    <label style="display:flex;gap:10px;align-items:center;margin:0 0 6px">
+      <input type="checkbox" name="pl_enabled" value="1" id="pl-en" style="width:auto;flex:none"{' checked' if pl_on else ''}>
+      <span><strong>Включить локальные плейлисты</strong></span>
+    </label>
+    <p class="muted" style="margin:0 0 10px;font-size:12.5px">По умолчанию выключено: плейлисты не показываются в каталогах и на ресивере,
+      кнопка «Плейлист» в каталогах сообщает об ошибке. После включения выберите, где хранить плейлисты.</p>
+    <div id="pl-opts"{'' if pl_on else ' style="display:none"'}>
+      <label style="display:flex;gap:10px;align-items:flex-start;margin:8px 0">
+        <input type="radio" name="pl_store" value="emulator" style="width:auto;flex:none;margin-top:3px"{' checked' if pl_store == 'emulator' else ''}>
+        <span>Сохранять плейлисты в папке эмулятора<br><code>{html.escape(emu_dir)}</code></span>
+      </label>
+      <label style="display:flex;gap:10px;align-items:flex-start;margin:8px 0">
+        <input type="radio" name="pl_store" value="folder" style="width:auto;flex:none;margin-top:3px"{' checked' if pl_store == 'folder' else ''}>
+        <span>Сохранять в каталоге (путь до каталога):</span>
+      </label>
+      <textarea name="pl_folder" id="pl-folder" rows="2" placeholder="/tmp/mnt/6EE7-47CC/playlists"{'' if pl_store == 'folder' else ' disabled'}>{html.escape(chr(10).join(pl_dirs))}</textarea>
+      <p class="muted" style="margin:4px 0 10px;font-size:12px">Пусто = искать .m3u по всем корням USB, а новые сохранять в <code>&lt;корень&gt;/playlists</code>.
+        Если задано несколько путей — новые плейлисты пишутся в первый. Применяется сразу, без перезапуска.</p>
+    </div>
+    <button type="submit">Сохранить настройки</button>
   </form>
-</div>"""
+</div>
+<script>(function(){{
+  var en=document.getElementById('pl-en'),opts=document.getElementById('pl-opts'),ta=document.getElementById('pl-folder');
+  function sync(){{
+    opts.style.display=en.checked?'':'none';
+    var f=document.querySelector('input[name=pl_store][value=folder]');
+    ta.disabled=!(f&&f.checked);
+  }}
+  en.addEventListener('change',sync);
+  var rs=document.querySelectorAll('input[name=pl_store]');for(var i=0;i<rs.length;i++)rs[i].addEventListener('change',sync);
+  sync();
+}})();</script>"""
 
-    if files is None or not (files.roots or files.playlist_folders):
+    if not pl_on:
+        return folder_card + """
+<div class="card"><p class="muted" style="margin:0">Локальные плейлисты выключены. Включите их выше — после этого здесь появится
+создание и редактирование плейлистов, а в каталогах (вкладка «Воспроизведение») — кнопка «Плейлист».</p></div>"""
+
+    if files is None or not files.roots:
         return folder_card + """
 <div class="card"><p class="muted">Корни USB не заданы. Укажите их в «Настройки → Локальные файлы»
 (обычно <code>/tmp/mnt</code>), затем вернитесь сюда.</p></div>"""
@@ -5080,6 +5403,93 @@ def _search_open_body(site: str, kind: str, ident: str, title: str, q: str,
     return "".join(parts)
 
 
+def _search_open_data(site: str, kind: str, ident: str, tab: str = "", page: int = 1, alb: str = "",
+                      per_page: int = 0) -> dict:
+    """Содержимое найденного артиста / альбома как данные (для приложения): те же вкладки Альбомы · Синглы · Треки
+    и та же пагинация, что у страницы /search/open. Треки возвращаются объектами клиента площадки."""
+    site = (site or "").lower()
+    kind = (kind or "artist").lower()
+    cl = _STATE.get(site)
+    if site not in _OPEN_SITES or cl is None:
+        return {"ok": False, "error": f"источник «{site}» недоступен"}
+    per_page = int(per_page or _OPEN_PER_PAGE)
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    albums: list = []
+    tracks: list = []
+    err = ""
+    try:
+        if kind == "album":
+            tracks = cl.get_release_tracks(ident) if site == "zvuk" else cl.get_album_tracks(ident)
+        elif site in ("deezer", "yandex", "kion", "zvuk"):
+            raw = cl.get_artist_albums(ident, limit=300) or []
+            for al in raw:
+                rt = (al.get("record_type") or "").lower()
+                nb = al.get("nb_tracks") or 0
+                albums.append({"id": str(al.get("id") or ""), "title": al.get("title") or "—",
+                               "year": (al.get("release_date") or al.get("year") or "")[:4], "nb": nb,
+                               "cover": al.get("cover") or "",
+                               "single": rt == "single" or (rt not in ("ep", "album", "compilation") and nb == 1)})
+            if site == "deezer":
+                fetch, fb = cl.get_album_tracks, (lambda: cl.get_artist_top_tracks(ident, limit=100))
+            elif site == "zvuk":
+                fetch, fb = cl.get_release_tracks, (lambda: cl.get_artist_tracks(ident, limit=1000))
+            else:
+                fetch, fb = cl.get_album_tracks, (lambda: cl.get_artist_tracks(ident, limit=100))
+            tracks = _tracks_by_albums(site, cl, ident, albums, fetch, fb)
+            if not albums:
+                _group_albums_from_tracks(tracks, albums)
+            else:
+                cnt: dict = {}
+                for tr in tracks:
+                    k = getattr(tr, "release_id", "") or getattr(tr, "album_id", "") or ""
+                    if k:
+                        cnt[k] = cnt.get(k, 0) + 1
+                for a_ in albums:
+                    if not a_["nb"] and cnt.get(a_["id"]):
+                        a_["nb"] = cnt[a_["id"]]
+                        a_["single"] = a_["single"] or a_["nb"] == 1
+        elif site in ("drivemusic", "promodj", "zaycev"):
+            if site == "promodj":
+                tracks = cl.get_user_tracks(ident)
+            elif site == "zaycev":
+                _pc, _pp, chunks = cl.list_layout("artist", ident)
+                for k in range(min(chunks or 0, 6)):
+                    tracks.extend(cl.get_chunk("artist", ident, k))
+            else:
+                tracks = cl.get_artist_tracks(ident, limit=1000)
+            _group_albums_from_tracks(tracks, albums, by_name=True)
+    except Exception as ex:   # noqa: BLE001
+        log.warning("app open %s/%s/%s: %s", site, kind, ident, ex)
+        err = str(ex)
+
+    _t = _STATE.get("tree")
+    if kind == "artist" and not alb and tracks and site in ("deezer", "yandex", "kion", "zvuk") \
+            and hasattr(_t, "set_page_artist_tracks"):
+        _t.set_page_artist_tracks(site, ident, tracks)       # ▶ на треке продолжит играть именно этот список
+    if alb:
+        tracks = [t for t in tracks if (getattr(t, "album", "") or "") == alb]
+        tab = "tracks"
+    has_alb = kind == "artist" and bool(albums)
+    full_albums = [a for a in albums if not a["single"]]
+    singles = [a for a in albums if a["single"]]
+    if kind == "album" or not has_alb or alb:
+        tab = "tracks"
+    elif tab not in ("albums", "singles", "tracks"):
+        tab = "albums" if full_albums else ("singles" if singles else "tracks")
+    items = full_albums if tab == "albums" else singles if tab == "singles" else tracks
+    total = len(items)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    chunk = items[(page - 1) * per_page: page * per_page]
+    return {"ok": not (err and not items), "error": err, "kind": kind, "tab": tab, "page": page, "pages": pages,
+            "total": total, "has_tabs": has_alb and not alb,
+            "counts": {"albums": len(full_albums), "singles": len(singles), "tracks": len(tracks)},
+            "albums": chunk if tab in ("albums", "singles") else [], "tracks": chunk if tab == "tracks" else []}
+
+
 # смена площадки в выпадающем списке: блок «Сохранённые в DLNA» и подсказка обновляются сразу,
 # без перезагрузки страницы и без запуска поиска (старые результаты другой площадки убираем)
 _SEARCH_SITE_JS = r"""
@@ -5627,14 +6037,9 @@ def _cur_settings() -> dict:
         except (TypeError, ValueError):
             return d
 
-    album = cp.get("skip_same_album")
-    if isinstance(album, str):
-        album = album.lower() in ("1", "true", "yes", "on")
     return {
         "max_idle_days": _int(cp.get("max_idle_days"), 0, 0, 3650),
         "max_folders": _int(cp.get("max_folders"), 100, 1, 1000),
-        "skip_artist_repeats": _int(cp.get("skip_artist_repeats"), 6, 0, 1000),
-        "skip_same_album": True if album is None else bool(album),
     }
 
 
@@ -5778,14 +6183,14 @@ def _current_body(open_svcs=None) -> str:
         'upd();})();</script>'
     )
 
-    chk = " checked" if st["skip_same_album"] else ""
     return f"""
 <div class="card">
   <h2>Что запоминать</h2>
   <p class="muted" style="font-size:12px;margin:0 0 8px">
-    На устройстве папка «* Текущий плейлист» — история подборок, которые вы слушали. Эмулятор
-    подрезает прослушанное у себя, а устройству отдаёт список как он был при старте плейлиста —
-    подрезанный вариант вы увидите, когда включите другой плейлист и вернётесь в этот.
+    На устройстве папка «Недослушанное» — подборки, которые вы сохранили сами: когда играет трек,
+    нажмите «💾 Дослушать» под шкалой перемотки в плеере (на ресивере это папка «💾 Сохранить, чтобы продолжить»). Автоматически ничего не сохраняется.
+    Эмулятор подрезает прослушанное у себя, а устройству отдаёт список как он был при старте
+    плейлиста — подрезанный вариант вы увидите, когда включите другой плейлист и вернётесь в этот.
   </p>
   <form method="POST" action="/current/save">
     <label>Сколько плейлистов помнить (для каждой площадки и устройства)</label>
@@ -5793,16 +6198,6 @@ def _current_body(open_svcs=None) -> str:
     <p class="muted" style="font-size:12px;margin-top:4px">
       Когда набирается больше, самые старые (по последнему воспроизведению) удаляются.
     </p>
-
-    <label>Не сохранять, если один исполнитель встречается в списке столько раз и более</label>
-    <input name="cur_skip_artist" type="number" min="0" max="1000" value="{st['skip_artist_repeats']}">
-    <p class="muted" style="font-size:12px;margin-top:4px">
-      По умолчанию <code>6</code>: страницы артистов и «лучшее исполнителя» в историю не попадают.
-      <code>0</code> — не проверять.
-    </p>
-
-    {_chk_simple("cur_skip_album", "Не сохранять, если у всех треков одинаковый ALBUM", chk,
-                 "это альбом целиком. Если альбома в тегах нет — плейлист сохраняется")}
 
     <label>Удалять неигравшие более (дней)</label>
     <input name="cur_idle_days" type="number" min="0" max="3650" value="{st['max_idle_days']}">
@@ -6026,9 +6421,11 @@ pre.okout{margin:8px 0 0;padding:10px 12px;border:1px solid var(--line);border-r
   box-shadow:var(--shadow);cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;flex:none;outline:none}
 .knob:focus-visible{border-color:var(--text)}
 .knob:active{cursor:grabbing;border-color:var(--text)}
-.knob i{position:absolute;left:50%;top:6px;width:4px;height:18px;margin-left:-2px;border-radius:2px;background:var(--acc)}
+.knob i{position:absolute;left:50%;top:5px;width:8px;height:8px;margin-left:-4px;border-radius:50%;background:var(--acc)}   /* точка у края — не заезжает на цифры */
 .knob::after{content:"";position:absolute;inset:14px;border-radius:50%;border:1px dashed var(--line2)}
 .knobw[hidden],#vol-btns[hidden]{display:none}
+.knobx{position:relative;display:inline-block;width:76px;height:76px}
+.knobv{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font-size:14px;letter-spacing:-.02em;font-weight:700;font-variant-numeric:tabular-nums}
 @media (max-width:640px){
   .okrow{grid-template-columns:minmax(0,1fr);gap:6px}
   .okctl select{width:100%;max-width:100%;flex:1 1 100%;text-overflow:ellipsis}
@@ -6065,18 +6462,24 @@ _OK_JS = r"""
     var b = e.querySelectorAll('button');
     for (var i = 0; i < b.length; i++) b[i].classList.toggle('on', v !== null && v !== undefined && (b[i].getAttribute('data-v') === (v ? '1' : '0')));
   }
+  function fmtVol(v, u) {   /* MVL × единица шкалы = показание на дисплее ресивера (напр. 81 → 40.5) */
+    if (v === null || v === undefined) return '—';
+    var x = v * (u || 1);
+    return ((u || 1) % 1 ? x.toFixed(1) : String(x));
+  }
   function render(d) {
     if (!d) return;
     for (var k in d) S[k] = d[k];
     var s = S, a = s.audio || s.sound || {};
     var p = $('ok-power');
     if (p) { p.textContent = s.power === true ? 'ON' : (s.power === false ? 'STANDBY' : '?'); p.className = 'badge ' + (s.power === true ? 'ok' : 'off'); }
-    txt('ok-vol', (s.volume === null || s.volume === undefined) ? '—' : String(s.volume));
+    txt('ok-vol', fmtVol(s.volume, s.vol_unit));
     txt('ok-mute', s.mute ? 'MUTE' : 'звук вкл.');
     txt('ok-in', s.input_name || '—');
     txt('ok-lm', s.listening_name || '—');
     txt('ok-play', s.playing || '—');
-    txt('ok-vol2', (s.volume === null || s.volume === undefined) ? '—' : String(s.volume));
+    txt('ok-vol2', fmtVol(s.volume, s.vol_unit));
+    txt('ok-vol3', fmtVol(s.volume, s.vol_unit));
     seg('seg-mute', s.mute === null || s.mute === undefined ? null : !!s.mute);
     setSel('sel-input', s.input); fillLm(s); setSel('sel-dimmer', s.dimmer);
     txt('ok-sleep', s.sleep ? (s.sleep + ' мин') : 'выкл.');
@@ -6324,7 +6727,8 @@ def _onkyo_body(flash: str = "") -> str:
                   '<span id="vol-btns" class="okctl" style="gap:8px">' + b("vol_down", "−")
                   + '<span class="okval" id="ok-vol2">—</span>' + b("vol_up", "+") + '</span>'
                   '<span id="vol-knobw" class="knobw" hidden>'
-                  '<span class="knob" id="vol-knob" role="slider" aria-label="Громкость" tabindex="0"><i></i></span>'
+                  '<span class="knobx"><span class="knob" id="vol-knob" role="slider" aria-label="Громкость" tabindex="0"><i></i></span>'
+                  '<span class="knobv" id="ok-vol3">—</span></span>'
                   '<span class="muted" style="font-size:12px">крутите — без ограничения</span></span>'
                   '<button type="button" class="ghost" id="vol-mode" title="Кнопки / крутилка" aria-label="Переключить кнопки и крутилку">🎛</button>')
     mute_row = row("Звук", '<span class="seg" id="seg-mute">'
@@ -6338,8 +6742,7 @@ def _onkyo_body(flash: str = "") -> str:
   <h2>Onkyo / Integra / Pioneer (eISCP)</h2>
   {head}
   <div style="margin-top:12px">
-  {row("Питание", b("power_on", "⏻ Включить") + b("power_off", "⏻ Выключить", "ghost"))}
-  {vol_row}
+  {row("Питание", b("power_on", "Включить") + b("power_off", "Выключить", "ghost"))}
   {mute_row}
   {row("Воспроизведение", b("prev", "⏮") + b("play", "▶") + b("pause", "⏸") + b("stop", "⏹") + b("next", "⏭") + b("net", "Вход NET", "ghost"))}
   {status_row}
@@ -6386,7 +6789,7 @@ def _onkyo_body(flash: str = "") -> str:
     </div>
     <div id="cec-p0">
       <div class="okpad">
-        {t("POWER", "⏻")}{t("INPUT", "INPUT")}{t("DISP", "DISP")}
+        {t("POWER", "POWER")}{t("INPUT", "INPUT")}{t("DISP", "DISP")}
         {t("GUIDE", "GUIDE")}{t("UP", "▲")}{t("SETUP", "SETUP")}
         {t("LEFT", "‹")}{t("ENTER", "OK", "acc")}{t("RIGHT", "›")}
         {t("PREV", "PREV")}{t("DOWN", "▼")}{t("RETURN", "↩")}
@@ -6401,7 +6804,7 @@ def _onkyo_body(flash: str = "") -> str:
     </div>
     <div id="cec-p1" style="display:none">
       <div class="okpad">
-        {d("POWER", "⏻")}{d("TOPMENU", "TOP MENU")}{d("MENU", "MENU")}
+        {d("POWER", "POWER")}{d("TOPMENU", "TOP MENU")}{d("MENU", "MENU")}
         {d("DISP", "DISP")}{d("UP", "▲")}{d("SETUP", "SETUP")}
         {d("LEFT", "‹")}{d("ENTER", "ENTER", "acc")}{d("RIGHT", "›")}
         {d("AUDIO", "AUDIO")}{d("DOWN", "▼")}{d("RETURN", "↩")}
@@ -6432,7 +6835,6 @@ def _onkyo_body(flash: str = "") -> str:
   {select("Late Night", "late_night", "late_night", _LTN, False)}
   {select("HDMI OUT", "hdmi_out", "hdmi_out", _HDO, False)}
   {row("HDMI CEC", segm("cec", "cec"))}
-  {select("Stereo Assign Mode", "stereo_assign", "stereo_assign", _SAM, False)}
   <p class="muted" style="margin:10px 0 0;font-size:12.5px">«—» — ресивер не ответил (функции нет в модели или она недоступна на текущем входе).
     Dirac Live, Stereo Assign Mode, Bluetooth-ресивер, «Сеть в режиме ожидания» и имя устройства в открытой спецификации eISCP отсутствуют —
     их коды можно выяснить через «Диагностика → Слушать ресивер».</p>
@@ -6442,7 +6844,7 @@ def _onkyo_body(flash: str = "") -> str:
     def zone(n: str) -> str:
         return (f'<div class="okzone" id="zone{n}" hidden><h4>Зона {n} <span class="muted" style="font-weight:400">'
                 f'<span id="z{n}-pw">?</span> · Vol <span id="z{n}-vol">—</span> · <span id="z{n}-mute">—</span></span></h4>'
-                + row("Питание", b(f"z{n}_power_on", "⏻ Вкл") + b(f"z{n}_power_off", "⏻ Выкл", "ghost"))
+                + row("Питание", b(f"z{n}_power_on", "Вкл") + b(f"z{n}_power_off", "Выкл", "ghost"))
                 + row("Громкость", b(f"z{n}_vol_down", "−") + b(f"z{n}_vol_up", "+") + b(f"z{n}_mute_toggle", "Mute", "ghost"))
                 + select("Источник", f"z{n}", f"z{n}_input", _INP) + '</div>')
 
@@ -6459,6 +6861,7 @@ def _onkyo_body(flash: str = "") -> str:
         + row("Список режимов",
               '<select id="sel-listen" onchange="ocSel(this,\'listen\')"></select>'
               '<button type="button" class="ghost" onclick="ocLmForget()" title="Очистить список этого ресивера">Сбросить</button>')
+        + select("Stereo Assign Mode", "stereo_assign", "stereo_assign", _SAM, False)
         + '<div class="muted" style="font-size:12.5px;margin:-4px 0 6px">Как в приложении Onkyo: каждое нажатие кнопки переключает '
           'на следующий режим группы. Ресивер сам не сообщает, какие режимы ему доступны, поэтому список пуст, '
           'пока вы их не пролистаете: режим, который ресивер принял, запоминается (даже после перезапуска) и '
@@ -6469,7 +6872,6 @@ def _onkyo_body(flash: str = "") -> str:
   <h3 style="margin:0 0 8px">Расширенное управление</h3>
   {select("Источник", "input", "input", _INP)}
   {lm_block}
-  {sleep_row}
   {select("Яркость дисплея", "dimmer", "dimmer", _DIM, False)}
   {zone("2")}{zone("3")}
 </div>
@@ -6515,6 +6917,7 @@ def _onkyo_body(flash: str = "") -> str:
 
 
 _REQ = threading.local()     # раздел ресивера, открытый в текущем запросе: "onkyo" | "yamaha" | None
+_APP_UA = "DlnaEmuApp"      # приложение для Android открывает страницы панели в WebView с этим маркером в User-Agent
 
 
 def _flag(v, default: bool = False) -> bool:
@@ -6533,6 +6936,13 @@ def _brand_on(brand: str) -> bool:
 
 
 _BRANDS = ("onkyo", "yamaha", "pioneer", "denon")
+
+
+def _rx_from_qs(qs: dict) -> Optional[str]:
+    """?rx=<марка> — вкладка конкретного ресивера (плеер, кнопки ▶ каталогов, нижняя панель): запрос обслуживает
+    именно он, а не «ресивер по умолчанию». Раздел в пути (/yamaha/…) приоритетнее."""
+    rx = str((qs.get("rx") or [""])[0] or "").strip().lower()
+    return rx if rx in _BRANDS and _brand_on(rx) else None
 
 
 def _eiscp_enabled() -> bool:
@@ -6636,9 +7046,21 @@ def _denon_apply_cfg(mgr) -> None:
         mgr.max_db = 0.0
 
 
+def _onkyo_apply_cfg() -> None:
+    """Шаг громкости Onkyo из remote_control.eiscp_volume_step (по умолчанию 0,5)."""
+    try:
+        from . import onkyo as _ok_mod
+        _rc = _cfg().get("remote_control") or {}
+        _ok_mod.set_vol_step(_rc.get("eiscp_volume_step") or 0.5)
+        _ok_mod.set_vol_unit(_rc.get("eiscp_volume_unit") or "auto")
+    except Exception:   # noqa: BLE001
+        log.debug("onkyo vol step", exc_info=True)
+
+
 def _apply_remote_control() -> None:
     """Применить настройки без перезапуска: для каждой включённой марки запустить поиск ресивера,
     для выключенной (если уже запускалась) — остановить и закрыть соединение."""
+    _onkyo_apply_cfg()
     for name in _BRANDS:
         on = _brand_on(name)
         if not on and "dlna_emu." + name not in sys.modules:
@@ -6839,8 +7261,8 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
 
     files:/tmp/mnt/.../EDM/Album  →  Локальные файлы / EDM / Album
     radio:xxx                     →  Radio / …
-    zvuk:current:…                →  Звук / * Текущий плейлист / …
-    yandex:current:…              →  Яндекс.Музыка / * Текущий плейлист / …
+    zvuk:current:…                →  Звук / Последние плейлисты / Недослушанное / …
+    yandex:current:…              →  Яндекс.Музыка / Последние плейлисты / Недослушанное / …
     """
     parent = (parent or "").strip()
     trail = []
@@ -6880,7 +7302,8 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
         trail = [{"title": "Звук", "index": None}]
         rest = parent[5:]
         if rest.startswith("current"):
-            trail.append({"title": "Текущий плейлист", "index": None})
+            trail.append({"title": "🕘 Последние плейлисты", "index": None})
+            trail.append({"title": "Недослушанное", "index": None})
             # folder id after current:
             bits = rest.split(":", 1)
             if len(bits) > 1 and bits[1]:
@@ -6895,7 +7318,8 @@ def _trail_from_parent(parent: str, title: str = "", idx=None):
         trail = [{"title": "Яндекс", "index": None}]
         rest = parent[7:]
         if rest.startswith("current"):
-            trail.append({"title": "Текущий плейлист", "index": None})
+            trail.append({"title": "🕘 Последние плейлисты", "index": None})
+            trail.append({"title": "Недослушанное", "index": None})
             bits = rest.split(":", 1)
             if len(bits) > 1 and bits[1]:
                 folder = bits[1].replace("_", " ")
@@ -7070,6 +7494,46 @@ def _browse_trail(object_id: str):
     return list(reversed(chain)), True
 
 
+def _current_save_ip() -> str:
+    """IP ресивера, под которым хранится «Недослушанное»: управляемый ресивер, а если удалённое
+    управление выключено — последний, кто запрашивал поток с этого сервера."""
+    ip = ""
+    try:
+        act = _rx().manager.active
+        ip = (act.host if act else "") or ""
+    except Exception:   # noqa: BLE001
+        ip = ""
+    if not ip:
+        try:
+            from .server import get_active_clients
+            ip = next((c.get("ip") for c in get_active_clients() if c.get("ip")), "") or ""
+        except Exception:   # noqa: BLE001
+            ip = ""
+    return ip
+
+
+def _save_current_for_oid(oid: str) -> dict:
+    """Кнопка «Сохранить, чтобы продолжить» (веб и приложение): заново открыть каталог oid «глазами
+    ресивера» только для чтения и положить показанный список в «Недослушанное»."""
+    tree = _STATE.get("tree")
+    oid = (oid or "").strip()
+    if tree is None or not oid:
+        return {"ok": False, "error": "Нет данных каталога"}
+    if not tree.current_save_allowed(oid):
+        return tree.save_current_playlist(oid, "")     # вернёт понятную причину отказа
+    ip = _current_save_ip()
+    try:
+        tree.set_request_client(ip, readonly=True)
+        tree.browse(oid, 0, 10000)
+        return tree.save_current_playlist(oid, ip)
+    except Exception as e:   # noqa: BLE001
+        log.exception("save_current_for_oid")
+        return {"ok": False, "error": str(e)}
+    finally:
+        if hasattr(tree, "set_request_client"):
+            tree.set_request_client("")
+
+
 def _browse_client_scope(tree):
     """Веб-каталог показывает дерево так, как его видит ресивер: с его «Текущим плейлистом»
     (история хранится по IP ресивера — без этого в веб-версии она пустая)."""
@@ -7238,21 +7702,48 @@ _BROWSE_DL_JS = r"""
 })();
 """
 
+def _flow_wave_parent(object_id: str) -> str:
+    """Волна Deezer Flow (`deezer:flowcfg:*`) открывается кнопкой ▶ в списке волн и не показывает свой список
+    слотов (он подгружается динамически). Любой прямой заход на неё показывает список волн, откуда её запускают."""
+    if not (object_id or "").startswith("deezer:flowcfg:"):
+        return object_id
+    with _BROWSE_LOCK:
+        hist = _BROWSE_TREE.get(object_id)
+    return (hist[0] if hist and hist[0] else "") or "deezer:flow"
+
+
+def _flow_wave_play_fields(object_id: str, cid: str, title: str, idx: int, base: str, trail: list, known: bool) -> dict:
+    """Поля запуска первого слота волны — ровно те, что у ▶ на треке Flow в каталоге (механизм Flow не меняется)."""
+    cfg_id = cid.split(":", 2)[-1]
+    if cfg_id == "default":
+        cfg_id = ""
+    cfg_key = cfg_id or "default"
+    wave_trail = ""
+    if known or object_id in ("", "0"):
+        wave_trail = json.dumps([{"title": n["title"], "index": n["index"]} for n in trail]
+                                + [{"title": title, "index": idx}], ensure_ascii=False)
+    return {"id": f"deezer:flowslot:{cfg_key}:0", "parent": cid, "idx": "0", "title": title,
+            "url": f"{base}/stream/deezer_flow/{quote(cfg_key, safe='')}/0" if base else "", "trail": wave_trail}
+
+
 def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bool = False,
-                 all_items: bool = False, dl_auto: bool = False, embed: bool = False) -> str:
+                 all_items: bool = False, dl_auto: bool = False, embed: bool = False, local: bool = False) -> str:
     """Каталог DLNA-emu в веб-панели + запуск трека на ресивере.
     embed=True — страница живёт во вкладке «Каталоги» страницы «Воспроизведение» (iframe): все ссылки
     и форма ▶ несут embed=1, чтобы переходы по папкам не выходили из этой вкладки."""
     eq = "&amp;embed=1" if embed else ""
+    if local:
+        eq += "&amp;local=1"          # вкладка «Этот браузер»: ресивер не нужен, с ним не синхронизируемся
+        sync = False
     tree = _STATE.get("tree")
     if tree is None:
         return '<div class="card"><p class="muted">ContentTree недоступен</p></div>'
-    if not _receiver_online():
+    if not local and not _receiver_online():
         return ('<div class="card"><p class="muted" style="margin:0">Ресивер не в сети — каталоги доступны, '
                 'только когда он отвечает. Включите ресивер или проверьте раздел '
                 '<a href="/onkyo" target="_top" style="color:var(--text)">разделом ресивера</a>.</p></div>')
 
-    object_id = object_id or "0"
+    object_id = _flow_wave_parent(object_id or "0")
     chain = None
     if object_id != "0":
         # id из адресной строки приходит раскодированным, в дереве он закодирован: берём настоящий id папки по реальному
@@ -7334,20 +7825,36 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     trail_json = _json.dumps([{"title": n["title"], "index": n["index"]} for n in trail],
                              ensure_ascii=False) if (known or object_id in ("", "0")) else ""
 
-    editable = (object_id == "files" or object_id.startswith("files:")) and _fe_enabled() and _fe_lib() is not None
+    local_dir = (object_id == "files" or object_id.startswith("files:")) and _fe_lib() is not None
+    editable = local_dir and _fe_enabled()
+    pl_chk = '<label class="pl-chk"><input type="checkbox" class="pl-sel"></label>' if local_dir else ""
     folder_cards, track_cards = [], []
     dl_sites: set = set()
     has_vt = False
     for i, (kind, cid, _pid, title, res) in enumerate(rows):
+        if cid.startswith("savecur:"):
+            continue          # пункт «💾 Сохранить…» — только для ресивера; индекс i сохраняем
         if kind == "container":
             card = (f'<a class="b-card b-folder" href="/browse?id={html.escape(cid, quote=True)}{eq}">'
                     f'<span class="b-ico">📁</span><span class="b-title">{html.escape(title)}</span>'
                     f'<span class="b-arrow">›</span></a>')
-            if editable and cid.startswith("files:"):
+            if cid.startswith("deezer:flowcfg:"):
+                wf = _flow_wave_play_fields(object_id, cid, title, start + i, base, trail, known)
+                hid = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v, quote=True)}">'
+                              for k, v in wf.items())
+                card = (f'<form method="POST" action="/browse/play" class="b-play-form" style="margin:0">{hid}'
+                        + ('<input type="hidden" name="embed" value="1">' if embed else '')
+                        + f'<input type="hidden" name="start" value="{start}">'
+                        f'<button type="submit" class="b-card b-folder" title="Включить волну" '
+                        f'style="width:100%;text-align:left;font:inherit;cursor:pointer">'
+                        f'<span class="b-ico">🌊</span><span class="b-title">{html.escape(title)}</span>'
+                        f'<span class="b-arrow">▶</span></button></form>')
+            if local_dir and cid.startswith("files:"):
+                fe_c = '<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>' if editable else ""
+                fe_r = '<button type="button" class="fe-q" data-act="ren" title="Переименовать папку">✎</button>' if editable else ""
                 card = (f'<div class="fe-row" data-cid="{html.escape(cid, quote=True)}" data-kind="dir" '
                         f'data-name="{html.escape(os.path.basename(_fe_cid_path(cid).rstrip("/")) or title, quote=True)}">'
-                        f'<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>{card}'
-                        f'<button type="button" class="fe-q" data-act="ren" title="Переименовать папку">✎</button></div>')
+                        f'{fe_c}{pl_chk}{card}{fe_r}</div>')
             folder_cards.append(card)
             continue
         if not res and base:
@@ -7371,11 +7878,12 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
                f'referrerpolicy="no-referrer" onerror="this.style.visibility=\'hidden\'">'
                if art else '<span class="b-ico">🎵</span>')
         fe_attr, fe_chk = "", ""
-        if editable and cid.startswith("file:"):
+        if local_dir and cid.startswith("file:"):
             fe_attr = (f' data-cid="{html.escape(cid, quote=True)}" data-kind="file" '
                        f'data-name="{html.escape(os.path.basename(_fe_cid_path(cid)) or title, quote=True)}"')
-            fe_chk = ('<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>'
-                      '<button type="button" class="fe-q" data-act="tags" title="Теги этого файла">✎</button>')
+            fe_chk = pl_chk + ('<label class="b-ed-chk"><input type="checkbox" class="fe-sel"></label>'
+                               '<button type="button" class="fe-q" data-act="tags" title="Теги этого файла">✎</button>'
+                               if editable else "")
         # станция из каталога vTuner (/stream/vt/<id>/<k>?n=<имя>) — кнопка ⭐ «В избранное» (окно выбора плейлиста)
         fav_btn = ""
         mv_ = re.search(r"/stream/vt/(\d{1,9})/([0-9a-fA-F]{16,128})(?:\?n=([^&#]*))?", res or "")
@@ -7472,6 +7980,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 </style>
 <div class="card b-wrap keep-color" id="b-wrap" data-oid="{html.escape(object_id, quote=True)}" data-start="{start}">
   {_FE_HTML if editable else ''}
+  {_PL_HTML if local_dir else ''}
   {'' if embed else '<div class="b-crumbs">' + crumbs_html + '</div>'}
   <p class="b-meta">{start + 1 if count else 0}–{start + count} из {total}{' · показан весь каталог' if all_items and total > _BROWSE_PAGE else ''}</p>
   {back_html}
@@ -7483,6 +7992,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 <script>{_BROWSE_DL_JS}</script>
 {_VT_ASSETS if has_vt else ''}
 {('<style>' + _FE_CSS + '</style><script>' + _FE_JS + '</script>') if editable else ''}
+{('<style>' + _PL_CSS + '</style><script>window.PL_CFG={"enabled":' + ('true' if _pl_enabled() else 'false') + '};</script><script>' + _PL_JS + '</script>') if local_dir else ''}
 """
 
 
@@ -7515,10 +8025,49 @@ def _queue_path_for_host(host: str) -> dict:
         if not chain:
             return {"ok": False}
         return {"ok": True, "folder": chain[-1]["id"],
+                "can_save_current": bool(tree.current_save_allowed(chain[-1]["id"])),
                 "chain": [{"id": n["id"], "title": n["title"]} for n in chain]}
     except Exception as e:   # noqa: BLE001
         log.debug("queue path: %s", e, exc_info=True)
         return {"ok": False}
+
+
+def _queue_save_for_host(host: str) -> dict:
+    """Кнопка «💾 Дослушать» в плеере: сохранить в «Недослушанное» тот список, из которого
+    ресивер играет трек СЕЙЧАС (берём прямо список очереди, а не id папки: у играющего трека папка —
+    служебная «…:current:…», из неё сохранять запрещено). Flow, волны, радио и файлы — отказ."""
+    try:
+        from .server import get_active_clients
+        tree = _STATE.get("tree")
+        if not host or tree is None:
+            return {"ok": False, "error": "Нет данных каталога"}
+        cl = next((c for c in get_active_clients() if c.get("ip") == host), None)
+        svc = (cl or {}).get("service") or ""
+        tid = (cl or {}).get("track_id") or ""
+        if not cl or not tid:
+            return {"ok": False, "error": "Сейчас ничего не играет"}
+        if svc in ("radio", "net", "usb", "local", "file", "files", "vtuner", ""):
+            return {"ok": False, "error": "Из этого источника сохранять нельзя"}
+        if re.search(r"deezer_flow|yandex-wave|flow|wave", str(cl.get("path") or "") + " " + str(tid), re.I):
+            return {"ok": False, "error": "Flow и волны сохранять нельзя"}
+        match = tree._oid_matcher(svc, tid)
+        key = tree._current_key(svc, host)
+        for everywhere in (False, True):
+            for title, tracks, fid in tree._queue_lists(svc, host, everywhere):
+                hit = next((t for t in tracks if match(t)), None)
+                if hit is None:
+                    continue
+                oids = " ".join(str(t.get("oid") or "") for t in tracks[:50])
+                if re.search(r":flow|:wave|flowslot", oids):
+                    return {"ok": False, "error": "Flow и волны сохранять нельзя"}
+                if not tracks:
+                    continue
+                return tree._save_list(key, {"title": title, "tracks": list(tracks), "src": fid or ""},
+                                       fid or "", host, hit.get("oid") or "")
+        return {"ok": False, "error": "Не нашёл список играющего трека — запустите его из «Каталогов»"}
+    except Exception as e:   # noqa: BLE001
+        log.exception("queue_save_for_host")
+        return {"ok": False, "error": str(e)}
 
 
 _FS_IDX: Dict[str, Any] = {"t": 0.0, "key": None, "rows": []}
@@ -7786,6 +8335,44 @@ def _fe_items(form, roots):
     return paths, bad
 
 
+def _pl_api(path: str, form: dict) -> dict:
+    """/api/pl/{list,get,save}: режим «Плейлист» в каталогах (локальные файлы) — создание и правка плейлистов."""
+    import json as _j
+    lib = _fe_lib()
+    if lib is None:
+        return {"ok": False, "error": "папки локальных файлов не настроены"}
+    if not getattr(lib, "pl_enabled", False):
+        return {"ok": False, "disabled": True, "error": "Включите в настройках локальные плейлисты!"}
+    op = path[len("/api/pl/"):]
+    if op == "list":
+        pls = lib.discover_playlists(force=True)
+        return {"ok": True, "playlists": [{"id": p.id, "title": p.title, "count": len(p.tracks)} for p in pls]}
+    if op == "get":
+        pl = lib.get_playlist((form.get("pid") or "").strip())
+        if not pl:
+            return {"ok": False, "error": "Плейлист не найден"}
+        return {"ok": True, "id": pl.id, "title": pl.title,
+                "tracks": [{"p": t.path, "name": t.name} for t in pl.tracks]}
+    if op == "save":
+        try:
+            raw = _j.loads(form.get("items") or "[]")
+        except ValueError:
+            raw = []
+        items = []
+        for it in (raw if isinstance(raw, list) else []):
+            if isinstance(it, dict) and it.get("k") in ("f", "d") and it.get("p"):
+                items.append(f'{it["k"]}:{it["p"]}')
+        pl, err = lib.save_playlist(form.get("title") or "", items, pid=(form.get("pid") or "").strip())
+        if err:
+            return {"ok": False, "error": err}
+        try:
+            _STATE["tree"].bump_update_id()
+        except Exception:   # noqa: BLE001
+            pass
+        return {"ok": True, "id": pl.id, "title": pl.title, "count": len(pl.tracks)}
+    return {"ok": False, "error": "неизвестный метод"}
+
+
 def _fe_handle(path: str, form: dict) -> dict:
     import json as _j
     from . import tagedit
@@ -7986,6 +8573,248 @@ def _fe_origin_ok(handler) -> bool:
 
 
 
+_PL_HTML = """
+<div class="pl-start" id="pl-start"><button type="button" class="pl-btn" id="pl-btn" title="Создать или изменить локальный плейлист">&#127925; Плейлист</button></div>
+<div class="pl-top" id="pl-bar" hidden>
+  <span class="pl-title">&#127925; <b id="pl-name"></b> &middot; <span id="pl-cnt">0</span></span>
+  <button type="button" id="pl-all">Все</button><button type="button" id="pl-none">Снять</button>
+  <button type="button" id="pl-ord" title="Порядок треков, название">&#8597; Порядок</button>
+  <button type="button" id="pl-save" class="pl-primary" title="Сохранить плейлист">&#10003; Сохранить</button>
+  <button type="button" id="pl-cancel" title="Отменить">&#10005;</button>
+</div>
+<div class="pl-modal" id="pl-modal" hidden><div class="pl-box" id="pl-box" role="dialog" aria-modal="true"></div></div>
+"""
+
+_PL_CSS = """
+.pl-start{display:flex;margin:0 0 8px}
+body.embed .pl-start,body.pl-on .pl-start{display:none}
+.pl-btn{font:inherit;font-size:13px;padding:7px 12px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:var(--text);cursor:pointer;white-space:nowrap}
+.pl-btn:hover{background:var(--card2)}
+.fe-top .pl-btn{height:36px;padding:0 12px}
+body.pl-on .fe-top{display:none!important}
+.pl-top{position:sticky;top:0;z-index:21;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 0;margin:-4px 0 8px;background:var(--bg);font-size:12.5px;color:var(--muted)}
+.pl-top[hidden]{display:none}
+.pl-title{flex:1 1 100%;color:var(--text);font-size:13.5px;word-break:break-word}
+.pl-top button,.pl-box button{font:inherit;font-size:12.5px;padding:6px 11px;border-radius:9px;border:1px solid var(--line2);background:transparent;color:var(--text);cursor:pointer}
+.pl-top button:hover,.pl-box button:hover{background:var(--card2)}
+.pl-top button.pl-primary,.pl-box button.pl-primary{background:var(--acc);color:var(--acc-fg);border-color:var(--acc)}
+body.pl-frame #pl-save{display:none}
+.pl-chk{display:none;align-items:center;flex:none;padding:0 2px;cursor:pointer}
+.pl-on .pl-chk{display:flex}
+.pl-chk input{width:18px;height:18px;margin:0;cursor:pointer}
+.fe-row{display:flex;align-items:stretch;gap:8px}
+.fe-row>a{flex:1;min-width:0}
+.pl-on .b-track{cursor:pointer}
+.pl-on .b-track.pl-picked,.pl-on .fe-row.pl-picked>a{border-color:var(--acc);background:var(--card2)}
+.pl-modal{position:fixed;inset:0;z-index:100;display:flex;justify-content:center;padding:14px;background:rgba(0,0,0,.55);overflow-y:auto;overscroll-behavior:contain}
+.pl-modal[hidden]{display:none}
+.pl-box{width:min(560px,100%);flex:none;margin:auto;box-sizing:border-box;background:var(--card);border:1px solid var(--line2);border-radius:14px;padding:16px 18px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.pl-box h3{margin:0 0 4px;font-size:16px}
+.pl-sub{font-size:12.5px;color:var(--muted);margin:2px 0 10px}
+.pl-sec{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:16px 0 6px}
+.pl-box input[type=text]{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:9px;border:1px solid var(--line2);background:var(--bg);color:var(--text);font:inherit;font-size:14px}
+.pl-act{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap}
+.pl-msg{margin:8px 0 0;font-size:12.5px;color:var(--muted)}
+.pl-msg.err{color:#e5827f}
+.pl-ex-row{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)}
+.pl-ex-t{flex:1;min-width:0;word-break:break-word;font-size:13.5px}
+.pl-ex-t small{color:var(--muted);margin-left:6px}
+.pl-ord-list{max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:10px;margin-top:10px}
+.pl-ord-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid var(--line)}
+.pl-ord-row:last-child{border-bottom:none}
+.pl-ord-n{flex:none;width:2.2em;text-align:right;color:var(--muted);font-size:12px}
+.pl-ord-t{flex:1;min-width:0;font-size:13px;word-break:break-word}
+.pl-ord-t small{display:block;color:var(--muted);font-size:11px;word-break:break-all}
+.pl-ord-b{display:flex;gap:4px;flex:none}
+.pl-ord-b button{padding:4px 8px!important;min-width:30px}
+.pl-toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:130;max-width:92vw;padding:10px 16px;border-radius:12px;background:var(--card2);border:1px solid var(--line2);font-size:13.5px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.pl-toast.err{border-color:#c0504d}
+.pl-box [hidden],.pl-top [hidden]{display:none!important}
+"""
+
+_PL_JS = r"""
+(function(){
+'use strict';
+var $=function(i){return document.getElementById(i);};
+var body=document.body,CFG=window.PL_CFG||{},KEY='pl-draft',D=null;
+var inFrame=false;try{inFrame=window.parent!==window;}catch(e){inFrame=true;}
+if(inFrame)body.classList.add('pl-frame');
+var pmodal=$('pl-modal'),pbox=$('pl-box');
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function post(url,data){var b=[],k;for(k in data)b.push(encodeURIComponent(k)+'='+encodeURIComponent(data[k]));
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b.join('&')}).then(function(r){return r.json();});}
+function toast(t,err){var d=document.createElement('div');d.className='pl-toast'+(err?' err':'');d.textContent=t;document.body.appendChild(d);setTimeout(function(){d.remove();},err?6000:3500);}
+function base(p){var a=String(p).replace(/[\\/]+$/,'').split(/[\\/]/);return a[a.length-1]||p;}
+function pathOf(cid){try{return decodeURIComponent(String(cid).replace(/^files?:/,''));}catch(e){return String(cid).replace(/^files?:/,'');}}
+function loadD(){try{D=JSON.parse(sessionStorage.getItem(KEY)||'null');}catch(e){D=null;}}
+function saveD(){try{if(D)sessionStorage.setItem(KEY,JSON.stringify(D));else sessionStorage.removeItem(KEY);}catch(e){}}
+function idx(k,p){if(!D)return -1;for(var i=0;i<D.items.length;i++)if(D.items[i].k===k&&D.items[i].p===p)return i;return -1;}
+function rowsEls(){return Array.prototype.slice.call(document.querySelectorAll('[data-cid]'));}
+function rowKP(r){return {k:r.getAttribute('data-kind')==='dir'?'d':'f',p:pathOf(r.getAttribute('data-cid')),n:r.getAttribute('data-name')||''};}
+function isOn(){return !!D&&body.classList.contains('pl-on');}
+function notify(){try{if(inFrame)parent.postMessage('pl-state',location.origin);}catch(e){}}
+function sync(){
+  rowsEls().forEach(function(r){var c=r.querySelector('.pl-sel');if(!c)return;var kp=rowKP(r);c.checked=!!D&&idx(kp.k,kp.p)>=0;r.classList.toggle('pl-picked',c.checked);});
+  $('pl-cnt').textContent=D?D.items.length:0;$('pl-name').textContent=D?D.name:'';
+  var b=$('pl-btn');if(b)b.innerHTML=isOn()?'&#10003; Сохранить':'&#127925; Плейлист';
+  notify();   /* страница плеера обновляет кнопку: «✓ Сохранить (N)» */
+}
+function setOn(on){
+  body.classList.toggle('pl-on',on);$('pl-bar').hidden=!on;
+  if(on&&window.feSet){try{window.feSet(false);}catch(e){}}
+  sync();
+}
+function end(){D=null;saveD();setOn(false);}
+function dlg(html){pbox.innerHTML=html;pmodal.hidden=false;pmodal.scrollTop=0;}
+function closeDlg(){pmodal.hidden=true;pbox.innerHTML='';}
+function touch(){return window.matchMedia&&window.matchMedia('(pointer:coarse)').matches;}   /* на телефоне фокус сразу открывает клавиатуру и сжимает окно */
+function pmsg(t,err){var m=pbox.querySelector('.pl-msg');if(m){m.className='pl-msg'+(err?' err':'');m.textContent=t;}}
+pmodal.addEventListener('mousedown',function(e){if(e.target===pmodal)closeDlg();});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!pmodal.hidden)closeDlg();});
+
+/* ---------- старт: название нового или выбор существующего ---------- */
+function startDialog(){
+  dlg('<h3>&#127925; Плейлист</h3><p class="pl-sub">Введите название — затем отметьте папки и файлы галочками (можно переходить по каталогам) и нажмите &#10003;.</p>'
+    +'<input type="text" id="pl-new" maxlength="80" placeholder="Название плейлиста, например: Дорога" autocomplete="off">'
+    +'<div class="pl-msg"></div><div class="pl-act"><button type="button" id="pl-x">Отмена</button><button type="button" class="pl-primary" id="pl-ok">Создать</button></div>'
+    +'<div class="pl-sec" id="pl-ex-h" hidden>Изменить существующий</div><div id="pl-ex"></div>');
+  var inp=$('pl-new');if(!touch())inp.focus();
+  $('pl-x').onclick=closeDlg;
+  function create(){
+    var n=inp.value.trim();if(!n){pmsg('Введите название плейлиста',true);return;}
+    D={name:n,pid:'',items:[]};saveD();closeDlg();setOn(true);
+  }
+  $('pl-ok').onclick=create;
+  inp.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();create();}});
+  fetch('/api/pl/list',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    if(!j||!j.ok||!j.playlists||!j.playlists.length)return;
+    $('pl-ex-h').hidden=false;
+    $('pl-ex').innerHTML=j.playlists.map(function(p){
+      return '<div class="pl-ex-row"><span class="pl-ex-t">'+esc(p.title)+'<small>'+p.count+' тр.</small></span><button type="button" data-pid="'+esc(p.id)+'">Изменить</button></div>';
+    }).join('');
+  }).catch(function(){});
+  $('pl-ex').onclick=function(e){
+    var b=e.target.closest&&e.target.closest('button[data-pid]');if(!b)return;
+    b.disabled=true;pmsg('Загружаю плейлист…');
+    post('/api/pl/get',{pid:b.getAttribute('data-pid')}).then(function(j){
+      if(!j||!j.ok){b.disabled=false;pmsg((j&&j.error)||'Не удалось открыть плейлист',true);return;}
+      D={name:j.title,pid:j.id,items:(j.tracks||[]).map(function(t){return {k:'f',p:t.p,n:t.name};})};
+      saveD();closeDlg();setOn(true);orderDialog();
+    }).catch(function(){b.disabled=false;pmsg('Нет связи с сервером',true);});
+  };
+}
+
+/* ---------- порядок треков и название ---------- */
+var undo=null;
+function renderOrder(keep){
+  var lst=pbox.querySelector('.pl-ord-list'),top=lst?lst.scrollTop:0;
+  var h=D.items.map(function(x,i){
+    return '<div class="pl-ord-row"><span class="pl-ord-n">'+(i+1)+'</span><span class="pl-ord-t">'+(x.k==='d'?'&#128193; ':'&#127925; ')+esc(x.n||base(x.p))
+      +(x.k==='d'?' <small>все файлы внутри</small>':'')+'<small>'+esc(x.p)+'</small></span>'
+      +'<span class="pl-ord-b"><button type="button" data-a="top" data-i="'+i+'" title="В начало">&#10514;</button>'
+      +'<button type="button" data-a="up" data-i="'+i+'" title="Выше">&#8593;</button>'
+      +'<button type="button" data-a="dn" data-i="'+i+'" title="Ниже">&#8595;</button>'
+      +'<button type="button" data-a="bot" data-i="'+i+'" title="В конец">&#10515;</button>'
+      +'<button type="button" data-a="rm" data-i="'+i+'" title="Убрать">&#10005;</button></span></div>';
+  }).join('');
+  var el=pbox.querySelector('.pl-ord-list');
+  el.innerHTML=h||'<p class="pl-msg" style="padding:10px">Пока ничего не выбрано — отметьте папки и файлы в каталогах.</p>';
+  el.scrollTop=keep?top:0;
+  pbox.querySelector('#pl-ord-cnt').textContent=D.items.length;
+}
+function orderDialog(){
+  if(!D)return;
+  dlg('<h3>Порядок и название</h3><p class="pl-sub">В плейлисте: <b id="pl-ord-cnt">0</b>. Папки добавляют все файлы внутри (по порядку имён).</p>'
+    +'<input type="text" id="pl-ord-name" maxlength="80" value="'+esc(D.name)+'">'
+    +'<div class="pl-act" style="justify-content:flex-start"><button type="button" id="pl-sh">&#128256; Перемешать</button><button type="button" id="pl-un" hidden>&#8617; Вернуть порядок</button></div>'
+    +'<div class="pl-msg"></div><div class="pl-ord-list"></div>'
+    +'<div class="pl-act"><button type="button" class="pl-primary" id="pl-done">Готово</button></div>');
+  renderOrder(false);undo=null;
+  $('pl-ord-name').oninput=function(){D.name=this.value;saveD();sync();};
+  $('pl-done').onclick=function(){if(!D.name.trim()){pmsg('Введите название плейлиста',true);return;}closeDlg();sync();notify();};
+  $('pl-sh').onclick=function(){
+    if(!D.items.length)return;var btn=this;btn.disabled=true;pmsg('Перемешиваю…');
+    post('/usb/shuffle',{items:D.items.map(function(x){return x.k+':'+x.p;}).join('\n')}).then(function(j){
+      btn.disabled=false;
+      if(!j||j.error||!j.items){pmsg((j&&j.error)||'Не удалось перемешать',true);return;}
+      undo=D.items.slice();D.items=j.items.map(function(p){return {k:'f',p:p,n:base(p)};});
+      saveD();renderOrder(false);sync();$('pl-un').hidden=false;
+      pmsg('Перемешано: '+j.items.length+' треков'+(j.expanded?' (папки раскрыты в файлы)':'')+'. Не забудьте сохранить плейлист.');
+    }).catch(function(){btn.disabled=false;pmsg('Нет связи с сервером',true);});
+  };
+  $('pl-un').onclick=function(){if(!undo)return;D.items=undo;undo=null;saveD();renderOrder(false);sync();this.hidden=true;pmsg('Порядок возвращён.');};
+}
+pbox.addEventListener('click',function(e){
+  var b=e.target.closest&&e.target.closest('button[data-a]');if(!b||!D)return;
+  var a=b.getAttribute('data-a'),i=+b.getAttribute('data-i'),it=D.items,x;
+  if(isNaN(i)||i<0||i>=it.length)return;
+  if(a==='rm')it.splice(i,1);
+  else if(a==='up'&&i>0){x=it[i];it[i]=it[i-1];it[i-1]=x;}
+  else if(a==='dn'&&i<it.length-1){x=it[i];it[i]=it[i+1];it[i+1]=x;}
+  else if(a==='top'&&i>0){x=it.splice(i,1)[0];it.unshift(x);}
+  else if(a==='bot'&&i<it.length-1){x=it.splice(i,1)[0];it.push(x);}
+  saveD();renderOrder(true);sync();
+});
+
+/* ---------- сохранение / отмена ---------- */
+function save(){
+  if(!D)return;
+  if(!D.name.trim()){orderDialog();return;}
+  if(!D.items.length){toast('Выберите хотя бы один файл или каталог',true);return;}
+  var s=$('pl-save');if(s)s.disabled=true;
+  post('/api/pl/save',{title:D.name,pid:D.pid||'',items:JSON.stringify(D.items.map(function(x){return {k:x.k,p:x.p};}))}).then(function(j){
+    if(s)s.disabled=false;
+    if(j&&j.ok){toast('Плейлист «'+j.title+'» сохранён: '+j.count+' треков');end();}
+    else toast((j&&j.error)||'Не удалось сохранить плейлист',true);
+  }).catch(function(){if(s)s.disabled=false;toast('Нет связи с сервером',true);});
+}
+function cancel(){
+  if(!D||!D.items.length){end();return;}
+  dlg('<h3>Отменить плейлист?</h3><p class="pl-sub">Выбранное ('+D.items.length+') будет сброшено, плейлист не сохранится.</p>'
+    +'<div class="pl-act"><button type="button" id="pl-keep">Продолжить</button><button type="button" class="pl-primary" id="pl-drop">Сбросить</button></div>');
+  $('pl-keep').onclick=closeDlg;$('pl-drop').onclick=function(){closeDlg();end();};
+}
+
+/* ---------- выбор галочками ---------- */
+document.addEventListener('change',function(e){
+  var t=e.target;if(!t.classList||!t.classList.contains('pl-sel')||!D)return;
+  var r=t.closest('[data-cid]');if(!r)return;var kp=rowKP(r),i=idx(kp.k,kp.p);
+  if(t.checked&&i<0)D.items.push(kp);if(!t.checked&&i>=0)D.items.splice(i,1);
+  saveD();sync();
+});
+document.addEventListener('click',function(e){   /* клик по строке трека ставит/снимает галочку (▶ работает как обычно) */
+  if(!isOn())return;
+  var row=e.target.closest&&e.target.closest('.b-track[data-cid]');
+  if(!row||e.target.closest('a,button,input,label,form'))return;
+  var c=row.querySelector('.pl-sel');if(c){c.checked=!c.checked;c.dispatchEvent(new Event('change',{bubbles:true}));}
+});
+function bulk(on){rowsEls().forEach(function(r){var c=r.querySelector('.pl-sel');if(c&&c.checked!==on){c.checked=on;c.dispatchEvent(new Event('change',{bubbles:true}));}});}
+$('pl-all').onclick=function(){bulk(true);};
+$('pl-none').onclick=function(){bulk(false);};
+$('pl-ord').onclick=orderDialog;
+$('pl-save').onclick=save;
+$('pl-cancel').onclick=cancel;
+
+/* ---------- вход ---------- */
+function click(){   /* кнопка «Плейлист»: старт; в режиме плейлиста ту же кнопку заменяет «✓ Сохранить» */
+  if(!CFG.enabled){toast('Включите в настройках локальные плейлисты!',true);return;}
+  if(isOn())save();else startDialog();
+}
+var btn=$('pl-btn');
+if(btn){
+  btn.onclick=click;
+  var ft=$('fe-top'),pen=$('fe-pen');
+  if(ft&&pen&&!body.classList.contains('embed')){ft.insertBefore(btn,pen);$('pl-start').style.display='none';}   /* между «Каталоги» и ✎ */
+}
+window.plState=function(){return {local:true,enabled:!!CFG.enabled,on:isOn(),n:D?D.items.length:0,name:D?D.name:''};};
+window.plClick=click;window.plSave=save;window.plCancel=cancel;window.plOrder=orderDialog;
+loadD();
+if(D&&CFG.enabled)setOn(true);else if(D){D=null;saveD();}
+else sync();
+})();
+"""
+
+
 _FE_CSS = """
 .fe-top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0;margin:-4px 0 8px;background:var(--bg)}
 .fe-pen{width:36px;height:36px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:var(--text);font-size:16px;cursor:pointer;line-height:1;padding:0}
@@ -8008,9 +8837,9 @@ body.embed.fe-on .fe-top{display:flex}
 .fe-row>a{flex:1;min-width:0}
 .fe-on .b-track{cursor:pointer}
 .fe-on .b-track.fe-picked,.fe-on .fe-row.fe-picked>a{border-color:var(--acc);background:var(--card2)}
-.fe-modal{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(0,0,0,.55)}
+.fe-modal{position:fixed;inset:0;z-index:100;display:flex;justify-content:center;padding:14px;background:rgba(0,0,0,.55);overflow-y:auto;overscroll-behavior:contain}
 .fe-modal[hidden]{display:none}
-.fe-box{width:min(520px,100%);max-height:calc(100vh - 28px);overflow:auto;background:var(--card);border:1px solid var(--line2);border-radius:14px;padding:16px 18px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.fe-box{width:min(520px,100%);flex:none;margin:auto;box-sizing:border-box;background:var(--card);border:1px solid var(--line2);border-radius:14px;padding:16px 18px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
 .fe-box h3{margin:0 0 4px;font-size:16px}
 .fe-box .fe-sub{font-size:12px;color:var(--muted);margin:0 0 12px;word-break:break-word}
 .fe-box label.fe-f{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px}
@@ -8050,6 +8879,11 @@ body.embed.fe-on .fe-top{display:flex}
 .fe-rect i[data-c=br]{right:-10px;bottom:-10px;cursor:nwse-resize}
 .fe-ci{margin:8px 0 0;font-size:12.5px;color:var(--muted);text-align:center}
 """
+
+# Логотип: облако-стриминг поверх «DLNA-сервера» — эмулятор подменяет DLNA-источник онлайн-стримингом
+_LOGO_SVG = '<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="dgi" x1="112" y1="102" x2="400" y2="300" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#3DF2C8"/><stop offset="1" stop-color="#5B8CFF"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="#15171D"/><rect x="96" y="276" width="320" height="126" rx="30" fill="#3A3F4E"/><rect x="226" y="334" width="138" height="18" rx="9" fill="#262A36"/><circle cx="142" cy="343" r="10" fill="#3DF2C8"/><circle cx="178" cy="343" r="10" fill="#6B7280"/><rect x="96" y="174" width="320" height="142" rx="71" fill="#15171D"/><circle cx="200" cy="196" r="76" fill="#15171D"/><circle cx="298" cy="178" r="92" fill="#15171D"/><rect x="112" y="190" width="288" height="110" rx="55" fill="url(#dgi)"/><circle cx="200" cy="196" r="60" fill="url(#dgi)"/><circle cx="298" cy="178" r="76" fill="url(#dgi)"/><polygon points="230,176 230,246 292,211" fill="#15171D" stroke="#15171D" stroke-width="12" stroke-linejoin="round"/></svg>'
+_LOGO_FAVICON = 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22dgf%22%20x1%3D%22112%22%20y1%3D%22102%22%20x2%3D%22400%22%20y2%3D%22300%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%233DF2C8%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%235B8CFF%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%22512%22%20height%3D%22512%22%20rx%3D%22112%22%20fill%3D%22%2315171D%22%2F%3E%3Crect%20x%3D%2296%22%20y%3D%22276%22%20width%3D%22320%22%20height%3D%22126%22%20rx%3D%2230%22%20fill%3D%22%233A3F4E%22%2F%3E%3Crect%20x%3D%22226%22%20y%3D%22334%22%20width%3D%22138%22%20height%3D%2218%22%20rx%3D%229%22%20fill%3D%22%23262A36%22%2F%3E%3Ccircle%20cx%3D%22142%22%20cy%3D%22343%22%20r%3D%2210%22%20fill%3D%22%233DF2C8%22%2F%3E%3Ccircle%20cx%3D%22178%22%20cy%3D%22343%22%20r%3D%2210%22%20fill%3D%22%236B7280%22%2F%3E%3Crect%20x%3D%2296%22%20y%3D%22174%22%20width%3D%22320%22%20height%3D%22142%22%20rx%3D%2271%22%20fill%3D%22%2315171D%22%2F%3E%3Ccircle%20cx%3D%22200%22%20cy%3D%22196%22%20r%3D%2276%22%20fill%3D%22%2315171D%22%2F%3E%3Ccircle%20cx%3D%22298%22%20cy%3D%22178%22%20r%3D%2292%22%20fill%3D%22%2315171D%22%2F%3E%3Crect%20x%3D%22112%22%20y%3D%22190%22%20width%3D%22288%22%20height%3D%22110%22%20rx%3D%2255%22%20fill%3D%22url%28%23dgf%29%22%2F%3E%3Ccircle%20cx%3D%22200%22%20cy%3D%22196%22%20r%3D%2260%22%20fill%3D%22url%28%23dgf%29%22%2F%3E%3Ccircle%20cx%3D%22298%22%20cy%3D%22178%22%20r%3D%2276%22%20fill%3D%22url%28%23dgf%29%22%2F%3E%3Cpolygon%20points%3D%22230%2C176%20230%2C246%20292%2C211%22%20fill%3D%22%2315171D%22%20stroke%3D%22%2315171D%22%20stroke-width%3D%2212%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E'
+
 
 _FE_HTML = """
 <div class="fe-top" id="fe-top">
@@ -8092,6 +8926,7 @@ function upd(){
   rows().forEach(function(r){var c=r.querySelector('.fe-sel');r.classList.toggle('fe-picked',!!(c&&c.checked));});
 }
 function setEdit(on){
+  if(on&&body.classList.contains('pl-on'))return;   /* идёт создание плейлиста */
   body.classList.toggle('fe-on',on);$('fe-tools').hidden=!on;
   try{sessionStorage.setItem('fe-on',on?'1':'');}catch(e){}
   if(!on){rows().forEach(function(r){var c=r.querySelector('.fe-sel');if(c)c.checked=false;});}
@@ -8107,7 +8942,9 @@ document.addEventListener('click',function(e){   /* в режиме правки
   if(!row||e.target.closest('a,button,input,label,form'))return;
   var c=row.querySelector('.fe-sel');if(c){c.checked=!c.checked;upd();}
 });
-function openBox(html){box.innerHTML=html;modal.hidden=false;var f=box.querySelector('input[type=text],input[type=number]');if(f){f.focus();if(f.select)f.select();}}
+function openBox(html){box.innerHTML=html;modal.hidden=false;modal.scrollTop=0;var f=box.querySelector('input[type=text],input[type=number]');
+  var touch=window.matchMedia&&window.matchMedia('(pointer:coarse)').matches;   /* на телефоне фокус сразу открывает клавиатуру и сжимает окно */
+  if(f&&!touch){f.focus();if(f.select)f.select();}}
 function closeBox(){modal.hidden=true;box.innerHTML='';}
 modal.addEventListener('mousedown',function(e){if(e.target===modal)closeBox();});
 document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!modal.hidden)closeBox();});
@@ -8341,6 +9178,58 @@ class WebUIHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    def _send_skin_css(self, skin_id: str):
+        """CSS скина (встроенная папка или <папка конфига>/skins/…); ETag — правки подхватываются сразу."""
+        import hashlib
+        from . import skins
+        sid = skins.clean_id(skin_id)
+        css = skins.get_css(sid, _config_path()) if sid else None
+        if css is None:
+            self._send_html(b"skin not found", 404)
+            return
+        body = css.encode("utf-8")
+        etag = '"%s"' % hashlib.md5(body).hexdigest()
+        try:
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send_skin_asset(self, rest: str):
+        """Картинка/шрифт из папки скина: /skins/<id>/<путь внутри папки>."""
+        from . import skins
+        sid, _, rel = rest.partition("/")
+        got = skins.get_asset(sid, rel, _config_path())
+        if got is None:
+            self._send_html(b"not found", 404)
+            return
+        body, mime = got
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _send_json(self, obj, code: int = 200):
         import json as _json
         body = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -8373,10 +9262,31 @@ class WebUIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         qs = parse_qs(urlparse(self.path).query)
+        _REQ.app_embed = _APP_UA in (self.headers.get("User-Agent") or "")
+        _REQ.skin = _skin_from_request(self)
+        if path.startswith("/skins/"):
+            rest = unquote(path[len("/skins/"):])
+            if rest.endswith(".css") and "/" not in rest:
+                self._send_skin_css(rest[:-len(".css")])
+            else:
+                self._send_skin_asset(rest)
+            return
+        if path.startswith("/app/v1/"):
+            from . import appapi
+            if appapi.handle(self, "GET", path, qs):
+                return
+        if path == "/api/local/stream":             # «Этот браузер»: поток трека через порт панели
+            from . import local_play
+            local_play.stream_proxy(self, (qs.get("p") or [""])[0])
+            return
+        if path == "/api/local/cover":
+            from . import appapi
+            appapi._cover_proxy(self, qs)
+            return
         _REQ.brand = ("yamaha" if path.startswith(("/yamaha", "/api/yamaha")) else
                       "pioneer" if path.startswith(("/pioneer", "/api/pioneer")) else
                       "denon" if path.startswith(("/denon", "/api/denon")) else
-                      "onkyo" if path.startswith(("/onkyo", "/api/onkyo")) else None)
+                      "onkyo" if path.startswith(("/onkyo", "/api/onkyo")) else None) or _rx_from_qs(qs)
         if path in ("/api/pioneer/live", "/api/pioneer/status"):
             path = path.replace("/pioneer/", "/onkyo/")
             if not _brand_on("pioneer"):
@@ -8423,7 +9333,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **u.status()} if u is not None else {"ok": False})
             return
         if path == "/api/download/jobs":
-            self._send_json({"enabled": _dl_enabled(), "jobs": _dl_mgr().snapshot()})
+            self._send_json({"enabled": _dl_enabled(), "dir": str((_cfg().get("download") or {}).get("dir") or ""),
+                             "jobs": _dl_mgr().snapshot()})
             return
         if path in ("/api/radio/now", "/api/radio/stations"):
             if not _eiscp_enabled():
@@ -8458,16 +9369,33 @@ class WebUIHandler(BaseHTTPRequestHandler):
             if not _eiscp_enabled():
                 self._send_html(_page("Воспроизведение", _eiscp_disabled_card(), active="settings"))
                 return
+            _on = [b for b in _BRANDS if _brand_on(b)]
+            if not _REQ.brand and len(_on) > 1:
+                # несколько ресиверов — у каждого своя вкладка; старые закладки /player ведут на «основной»
+                _q = "&".join(f"{k}={quote(v[0], safe='')}" for k, v in qs.items() if v)
+                self.send_response(302)
+                self.send_header("Location", "/player?rx=" + _rx_brand() + ("&" + _q if _q else ""))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            _brand_now = _REQ.brand or _rx_brand()
             from .player_page import PLAYER_BODY
             _dl_cfg = json.dumps({"enabled": _dl_enabled(), "sites": _dl_sites()}, ensure_ascii=False).replace("</", "<\\/")
             # ?cat=<query каталога> — открыть вкладку «Каталоги» сразу на нужной папке (старые закладки /browse)
             _cat = (qs.get("cat") or [""])[0]
             _cat_init = json.dumps(_cat, ensure_ascii=False).replace("</", "<\\/")
             _np0 = json.dumps(_np_snapshot(), ensure_ascii=False).replace("</", "<\\/")
-            self._send_html(_page("Воспроизведение",
+            _rx_js = json.dumps(_brand_now)
+            self._send_html(_page(_rx_label(_brand_now),
+                                  f"<script>window.PAGE_RX={_rx_js};"
+                                  f"try{{localStorage.setItem('dlna-out','rx:'+window.PAGE_RX);}}catch(e){{}}</script>" +
                                   PLAYER_BODY.replace("__DL_CFG__", _dl_cfg).replace("__CAT_INIT__", _cat_init)
-                                  .replace("__NP_INIT__", _np0),
-                                  active="player"))
+                                  .replace("__NP_INIT__", _np0).replace("__RX_SETTINGS__", "/" + _brand_now),
+                                  active="player:" + _brand_now))
+            return
+        if path == "/listen":
+            from .local_web import LISTEN_BODY
+            self._send_html(_page("Этот браузер", LISTEN_BODY, active="listen"))
             return
         if path == "/api/lyrics":
             q = lambda k: (qs.get(k) or [""])[0]
@@ -8526,7 +9454,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 return
             self._send_html(_rx_page())
             return
-        if path == "/browse" and not _eiscp_enabled():
+        if path == "/browse" and not _eiscp_enabled() and (qs.get("local") or [""])[0] != "1":
             self._send_html(_page("Каталоги", _eiscp_disabled_card(), active="settings",
                                   embed=(qs.get("embed") or [""])[0] == "1"))
             return
@@ -8550,8 +9478,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 st_ = 0
             all_ = (qs.get("all") or [""])[0] == "1"
             dl_ = (qs.get("dl") or [""])[0] == "1"
-            self._send_html(_page("Каталоги", _browse_body(oid, start=st_, sync=not all_, all_items=all_, dl_auto=dl_,
-                                                           embed=True),
+            lo_ = (qs.get("local") or [""])[0] == "1"
+            self._send_html(_page("Каталоги", _browse_body(oid, start=st_, sync=not all_ and not lo_, all_items=all_,
+                                                           dl_auto=dl_, embed=True, local=lo_),
                                   active="player", embed=True))
             return
         if path == "/api/onkyo/status":
@@ -8564,7 +9493,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/nowplaying":
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
-            _np = _untranslit(_enrich_now_year(_enrich_now_cover(_apply_input_state(_onkyo.manager.now_playing()))))
+            # сначала вернуть русские названия, потом сверять с сервером обложку/год: сверка идёт по названию,
+            # и транслит («Kino») с оригиналом («Кино») не совпадал — обложка сервера терялась
+            _np = _enrich_now_year(_enrich_now_cover(_untranslit(_apply_input_state(_onkyo.manager.now_playing()))))
             _np_remember(_np)
             self._send_json(_np)
             return
@@ -8577,6 +9508,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 _usb_body(edit_pid=(qs.get("edit") or [""])[0], new=bool(qs.get("new"))),
                 active="settings",
             ))
+            return
+        if path == "/api/pl/list":
+            self._send_json(_pl_api(path, {}))
             return
         if path == "/api/usb/ls":
             tree = _STATE.get("tree")
@@ -8659,6 +9593,11 @@ class WebUIHandler(BaseHTTPRequestHandler):
             self._send_html(_page("Консоль", _logs_body(), active="logs"))
             return
 
+        if path == "/download/file":
+            from . import appapi
+            appapi._dl_file(self, qs)
+            return
+
         if path == "/logs/download":
             with _LOG_LOCK:
                 lines = list(_LOG_BUFFER)
@@ -8688,9 +9627,12 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        _REQ.app_embed = _APP_UA in (self.headers.get("User-Agent") or "")
+        _REQ.skin = _skin_from_request(self)
         _REQ.brand = ("yamaha" if path.startswith("/yamaha/") else "pioneer" if path.startswith("/pioneer/")
                       else "denon" if path.startswith("/denon/")
-                      else "onkyo" if path.startswith("/onkyo/") else None)
+                      else "onkyo" if path.startswith("/onkyo/") else None) \
+            or _rx_from_qs(parse_qs(urlparse(self.path).query))
         if path.startswith("/yamaha/"):
             path = "/onkyo/" + path[len("/yamaha/"):]            # те же ручки, менеджер выбирается по разделу
         elif path.startswith("/pioneer/"):
@@ -8704,8 +9646,16 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+        if path.startswith("/app/v1/"):
+            from . import appapi
+            if appapi.handle(self, "POST", path, parse_qs(urlparse(self.path).query), raw):
+                return
         form = {k: (v[0] if v else "") for k, v in parse_qs(raw, keep_blank_values=True).items()}
 
+        if path == "/api/local/resolve":           # «Этот браузер»: очередь для кнопки ▶ без ресивера
+            from . import local_play
+            self._send_json(local_play.resolve_web(form.pop("what", ""), form))
+            return
         if path == "/api/files/play":
             if not _eiscp_enabled():
                 self._send_json({"ok": False, "error": "удалённое управление выключено"})
@@ -8714,6 +9664,16 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 self._send_json(_files_play(form.get("cid") or ""))
             except Exception as e:   # noqa: BLE001
                 log.exception("files play")
+                self._send_json({"ok": False, "error": str(e)})
+            return
+        if path in ("/api/pl/get", "/api/pl/save"):
+            if not _fe_origin_ok(self):
+                self._send_json({"ok": False, "error": "запрос отклонён (чужой источник)"}, 403)
+                return
+            try:
+                self._send_json(_pl_api(path, form))
+            except Exception as e:   # noqa: BLE001
+                log.exception("pl api")
                 self._send_json({"ok": False, "error": str(e)})
             return
         if path.startswith("/api/files/"):
@@ -8905,6 +9865,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
             ))
             return
 
+        if path == "/browse/save_current":
+            self._send_json(_save_current_for_oid(form.get("id") or ""))
+            return
+
+        if path == "/api/queue/save":
+            self._send_json(_queue_save_for_host(form.get("host") or "") if _eiscp_enabled()
+                            else {"ok": False, "error": "Удалённое управление выключено"})
+            return
+
         if path == "/current/save":
             tree = _STATE.get("tree")
             cfg = _cfg()
@@ -8918,11 +9887,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
             cp = cfg.setdefault("current_playlists", {})
             cp["max_folders"] = _ci("cur_max_folders", 100, 1, 1000)
-            try:
-                cp["skip_artist_repeats"] = max(0, min(int(form.get("cur_skip_artist", 6)), 1000))
-            except (TypeError, ValueError):
-                cp["skip_artist_repeats"] = 6
-            cp["skip_same_album"] = bool(form.get("cur_skip_album"))
+            cp.pop("skip_artist_repeats", None)      # старые правила автосохранения больше не нужны
+            cp.pop("skip_same_album", None)
             cp["max_idle_days"] = _ci("cur_idle_days", 0, 0, 3650)
             msg = "Сохранено"
             try:
@@ -8933,11 +9899,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 msg = f"Не удалось записать config.yaml: {e}"
             if tree is not None:
                 try:
-                    cut = tree.configure_current(
-                        max_folders=cp["max_folders"],
-                        skip_artist_repeats=cp["skip_artist_repeats"],
-                        skip_same_album=cp["skip_same_album"],
-                    )
+                    cut = tree.configure_current(max_folders=cp["max_folders"])
                     pr = tree.prune_current_playlists(cp["max_idle_days"]) if cp["max_idle_days"] > 0 else 0
                     if cut or pr:
                         msg += f". Удалено: по лимиту {cut}, по сроку {pr}"
@@ -9098,6 +10060,39 @@ class WebUIHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 msg = f"Ошибка сохранения: {e}"
             self._send_html(_page("Ротация радио", _radiohist_body(), flash=msg, active="radiohist"))
+            return
+
+        if path == "/usb/settings":
+            cfg = _cfg()
+            f_ = cfg.setdefault("files", {})
+            en_ = bool(form.get("pl_enabled"))
+            store_ = form.get("pl_store") if form.get("pl_store") in ("emulator", "folder") else "emulator"
+            folders_ = [ln.strip() for ln in (form.get("pl_folder") or "").replace(",", "\n").splitlines() if ln.strip()]
+            msg = "Настройки локальных плейлистов сохранены"
+            if store_ == "folder":
+                f_["playlists_folder"] = folders_
+            pc_ = f_.get("playlists") if isinstance(f_.get("playlists"), dict) else {}
+            pc_["enabled"] = en_
+            pc_["store"] = store_
+            f_["playlists"] = pc_
+            try:
+                _save_yaml(cfg, _config_path())
+                _STATE["cfg"] = cfg
+                tree = _STATE.get("tree")
+                lib = getattr(tree, "files", None) if tree is not None else None
+                if lib is not None:
+                    from .files_lib import parse_playlist_cfg
+                    en2, st2, dirs2 = parse_playlist_cfg(f_)
+                    lib.configure_playlists(en2, st2, _pl_emu_dir(), dirs2)
+                    try:
+                        tree.bump_update_id()
+                    except Exception:   # noqa: BLE001
+                        pass
+                else:
+                    msg += " (перезапустите службу, чтобы применить)"
+            except Exception as e:      # noqa: BLE001
+                msg = f"Ошибка сохранения: {e}"
+            self._send_html(_page("Локальные плейлисты", _usb_body(), flash=msg, active="settings"))
             return
 
         if path == "/usb/folder":
@@ -9660,6 +10655,12 @@ class WebUIHandler(BaseHTTPRequestHandler):
             cfg["remote_control"].pop("brand", None)
             cfg["remote_control"]["eiscp_sync"] = _b("rc_eiscp_sync")
             cfg["remote_control"]["eiscp_sync_wait"] = _b("rc_eiscp_sync_wait")
+            try:
+                from . import onkyo as _ok_mod
+                cfg["remote_control"]["eiscp_volume_unit"] = _ok_mod.set_vol_unit(form.get("rc_eiscp_volume_unit"))
+                cfg["remote_control"]["eiscp_volume_step"] = _ok_mod.set_vol_step(form.get("rc_eiscp_volume_step") or "0.5")
+            except Exception:   # noqa: BLE001
+                cfg["remote_control"]["eiscp_volume_step"] = 0.5
             cfg["remote_control"]["yamaha"] = _b("rc_yamaha")
             cfg["remote_control"]["yamaha_sync"] = _b("rc_yamaha_sync")
             cfg["remote_control"]["yamaha_sync_wait"] = _b("rc_yamaha_sync_wait")
@@ -9956,12 +10957,26 @@ class WebUIHandler(BaseHTTPRequestHandler):
         self._redirect("/")
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    """Обрыв соединения клиентом (закрыл вкладку, приложение отменило загрузку обложки/файла) — не ошибка службы:
+    стандартный handle_error печатал на каждый такой обрыв длинный Traceback в лог."""
+
+    def handle_error(self, request, client_address):   # noqa: D401
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            log.debug("web: клиент %s оборвал соединение (%s)", client_address[0] if client_address else "?", exc)
+            return
+        super().handle_error(request, client_address)
+
+
 def start_webui(host: str, port: int) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((host, port), WebUIHandler)
+    httpd = _QuietHTTPServer((host, port), WebUIHandler)
     t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
     t.start()
     threading.Thread(target=_log_autoclean_loop, name="log-autoclean", daemon=True).start()
     any_on = False
+    _onkyo_apply_cfg()
     for name in _BRANDS:
         if not _brand_on(name):
             continue

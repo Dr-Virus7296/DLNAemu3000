@@ -34,7 +34,8 @@ log = logging.getLogger("dlna_emu.tagger")
 
 COVER_PX = 500
 MARKER = "DLNA_EMU_TAGS"
-MARKER_VER = "2"     # 2: исполнители «A & B», «(feat. …)» в названии, тег ARTISTS. Файл с маркером другой версии
+MARKER_VER = "3"     # 3: тег SOURCE — ссылка на страницу трека на площадке, откуда он скачан
+#                      2: исполнители «A & B», «(feat. …)» в названии, тег ARTISTS. Файл с маркером другой версии
 #                      при повторной загрузке получает теги заново (аудио не перекачивается)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -132,6 +133,12 @@ def _skip_id3v2(f) -> int:
     return 0
 
 
+def _ascii_url(u: str) -> str:
+    """URL только из ASCII (кириллица в пути — %XX): WOAS в ID3 хранится в latin-1."""
+    from urllib.parse import quote
+    return quote(u, safe=":/?#[]@!$&'()*+,;=%-._~")
+
+
 def _id3_frames(meta: Meta, cover: Optional[bytes]) -> bytes:
     fr: List[bytes] = []
     txt = {"TIT2": "title", "TPE1": "artist", "TALB": "album", "TPE2": "albumartist", "TCON": "genre",
@@ -153,6 +160,11 @@ def _id3_frames(meta: Meta, cover: Optional[bytes]) -> bytes:
     if arts:                                                # TXXX:ARTISTS — все исполнители (UTF-16, значения через «; »)
         fr.append(_frame("TXXX", b"\x01\xff\xfe" + "ARTISTS".encode("utf-16-le") + b"\x00\x00"
                          + b"\xff\xfe" + "; ".join(arts).encode("utf-16-le")))
+    src = meta.get("source") or ""
+    if src:                                                 # SOURCE — откуда скачан трек: TXXX:SOURCE + стандартный WOAS
+        fr.append(_frame("TXXX", b"\x01\xff\xfe" + "SOURCE".encode("utf-16-le") + b"\x00\x00"
+                         + b"\xff\xfe" + src.encode("utf-16-le")))
+        fr.append(_frame("WOAS", _ascii_url(src).encode("latin-1")))
     fr.append(_frame("TXXX", b"\x00" + MARKER.encode() + b"\x00" + MARKER_VER.encode()))
     if cover:
         mime = b"image/png" if cover[:4] == b"\x89PNG" else b"image/jpeg"
@@ -201,6 +213,8 @@ def _vorbis_block(meta: Meta) -> bytes:
     for a_ in (meta.get("artists") or "").split(ARTISTS_SEP):
         if a_:
             pairs.append(("ARTISTS", a_))                   # по одному полю ARTISTS на исполнителя
+    if meta.get("source"):
+        pairs.append(("SOURCE", meta["source"]))
     pairs.append((MARKER, MARKER_VER))
     out = struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", len(pairs))
     for k, v in pairs:
@@ -313,6 +327,8 @@ def _ilst(meta: Meta, cover: Optional[bytes]) -> bytes:
     arts = [x for x in (meta.get("artists") or "").split(ARTISTS_SEP) if x]
     if arts:
         items.append(free("ARTISTS", "; ".join(arts)))
+    if meta.get("source"):
+        items.append(free("SOURCE", meta["source"]))
     items.append(free(MARKER, MARKER_VER))
     if cover:
         items.append(_atom(b"covr", _data_atom(14 if cover[:4] == b"\x89PNG" else 13, cover)))
@@ -968,6 +984,27 @@ _COLLECTORS = {"deezer": _collect_deezer, "yandex": _collect_yandex_like, "kion"
                "zvuk": _collect_zvuk, "drivemusic": _collect_drivemusic, "zaycev": _collect_zaycev}
 
 
+_SOURCE_TPL = {
+    "deezer": "https://www.deezer.com/track/{}",
+    "yandex": "https://music.yandex.ru/track/{}",
+    "zvuk": "https://zvuk.com/track/{}",
+    "kion": "https://music.mts.ru/track/{}",
+}
+
+
+def source_url(site: str, tid: str, page_url: str = "") -> str:
+    """Ссылка на страницу трека на площадке, откуда он скачан (тег SOURCE). page_url (страница трека, известная
+    из поиска/каталога) — точнее всего; иначе ссылка по id для площадок, где она строится из id."""
+    pu = (page_url or "").strip()
+    if pu.startswith(("http://", "https://")):
+        return pu
+    tpl = _SOURCE_TPL.get((site or "").lower())
+    tid = str(tid or "").strip()
+    if tpl and tid:
+        return tpl.format(tid.rsplit("/", 1)[-1])
+    return ""
+
+
 def collect(site: str, tid: str, client, hints: Optional[dict] = None) -> Tuple[Meta, Optional[bytes]]:
     """(теги, обложка 500x500 JPEG). Всё best effort: что площадка не отдала — просто не пишется.
 
@@ -1007,4 +1044,91 @@ def collect(site: str, tid: str, client, hints: Optional[dict] = None) -> Tuple[
         if arts:
             meta["artists"] = ARTISTS_SEP.join(arts)
     cover = prepare_cover(raw) if raw else None
+    if not meta.get("source"):
+        src = source_url(site, tid, (hints or {}).get("page_url") or "")
+        if src:
+            meta["source"] = src
     return meta, cover
+
+
+
+# ============================================================ теги в потоке (скачивание на телефон / в браузер)
+
+def tag_stream(chunks, meta: Meta, cover: Optional[bytes]):
+    """Вставить теги и обложку в поток MP3/FLAC на лету — без временного файла (на роутере /tmp — это ОЗУ).
+    Старые теги из начала потока (ID3v2 / блоки FLAC VORBIS_COMMENT, PICTURE, PADDING) заменяются нашими.
+    Другие форматы (M4A, OGG…) и всё непонятное отдаются как есть."""
+    it = iter(chunks)
+    buf = bytearray()
+    limit = 24 * 1024 * 1024                                 # больше — не метаданные, а что-то не то: отдаём как есть
+
+    def need(n: int) -> bool:
+        while len(buf) < n:
+            c = next(it, None)
+            if c is None:
+                return False
+            if c:
+                buf.extend(c)
+        return True
+
+    def passthrough():
+        if buf:
+            yield bytes(buf)
+        for c in it:
+            if c:
+                yield c
+
+    need(10)
+    head = bytes(buf[:10])
+    if head[:4] == b"fLaC":
+        pos, blocks = 4, []
+        while True:
+            if not need(pos + 4):
+                yield from passthrough()
+                return
+            h = buf[pos:pos + 4]
+            last, typ, ln = bool(h[0] & 0x80), h[0] & 0x7F, int.from_bytes(h[1:4], "big")
+            if pos + 4 + ln > limit or not need(pos + 4 + ln):
+                yield from passthrough()
+                return
+            blocks.append((typ, bytes(buf[pos + 4:pos + 4 + ln])))
+            pos += 4 + ln
+            if last:
+                break
+        keep = [(t, d) for t, d in blocks if t not in (1, 4, 6)]
+        keep.append((4, _vorbis_block(meta)))
+        if cover:
+            keep.append((6, _picture_block(cover)))
+        keep.append((1, b"\x00" * 256))
+        out = bytearray(b"fLaC")
+        for i, (t, d) in enumerate(keep):
+            out += bytes([(0x80 if i == len(keep) - 1 else 0) | t]) + len(d).to_bytes(3, "big") + d
+        yield bytes(out)
+        rest = bytes(buf[pos:])
+        if rest:
+            yield rest
+        for c in it:
+            if c:
+                yield c
+        return
+    skip = 0
+    if head[:3] == b"ID3" and len(head) == 10 and head[3] in (2, 3, 4) and all(b < 0x80 for b in head[6:10]):
+        skip = 10 + ((head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]) + (10 if head[5] & 0x10 else 0)
+        if skip > limit or not need(skip + 2):
+            yield from passthrough()
+            return
+        b0, b1 = buf[skip], buf[skip + 1]
+        if not (b0 == 0xFF and (b1 & 0xE0) == 0xE0):
+            yield from passthrough()                          # за ID3 не MP3-кадр — не трогаем
+            return
+    elif not (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        yield from passthrough()                              # не MP3 и не FLAC
+        return
+    body = _id3_frames(meta, cover) + b"\x00" * 512
+    yield b"ID3" + b"\x03\x00" + b"\x00" + _id3_size(len(body)) + body
+    rest = bytes(buf[skip:])
+    if rest:
+        yield rest
+    for c in it:
+        if c:
+            yield c

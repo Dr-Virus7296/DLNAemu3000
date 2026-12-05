@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
+from .deezer_explore import DeezerExploreMixin
 from .deezer_cdn import STALL_WEIGHT, get_cdn_health, host_of
 
 log = logging.getLogger("dlna_emu.deezer")
@@ -21,6 +22,15 @@ CDN_READ_TIMEOUT = 30
 CDN_MAX_RESUMES = 4
 # Сколько «подвисаний» за один трек терпим, прежде чем переключиться на другой CDN на лету
 CDN_STALLS_SWITCH = 3
+# «Медленный» CDN: данные идут без длинных пауз, но медленнее, чем их проигрывает ресивер (у него кончается буфер,
+# звук заикается). Окно наблюдения — CDN_SLOW_WINDOW с; окно «медленное», если почти всё время ждали CDN
+# (≥ CDN_SLOW_BUSY) и получили меньше, чем нужно для воспроизведения. CDN_SLOW_SWITCH таких окон подряд — смена CDN.
+CDN_SLOW_WINDOW = 8.0
+CDN_SLOW_BUSY = 0.85
+CDN_SLOW_SWITCH = 2
+# байт/с, нужных для воспроизведения, если длительность трека неизвестна
+_FMT_NEED_BPS = {"FLAC": 125_000, "MP3_320": 40_000, "MP3_256": 32_000, "MP3_192": 24_000, "MP3_128": 16_000,
+                 "MP3_64": 8_000}
 
 GW = "https://www.deezer.com/ajax/gw-light.php"
 API = "https://api.deezer.com"
@@ -33,6 +43,14 @@ QUALITY_MAP = {
     "mp3_128": "MP3_128",
     "mp3_320": "MP3_320",
     "flac": "FLAC",
+}
+
+# Названия жанров публичного API по-русски (остальные — как отдал API)
+GENRE_RU = {
+    132: "Поп", 116: "Рэп / Хип-хоп", 152: "Рок", 113: "Танцевальная", 165: "R&B",
+    85: "Альтернатива", 106: "Электронная", 129: "Джаз", 98: "Классика", 464: "Метал",
+    144: "Регги", 466: "Фолк", 169: "Соул и фанк", 153: "Блюз", 197: "Латиноамериканская",
+    95: "Детская", 173: "Кино и игры", 75: "Бразильская", 2: "Африканская", 16: "Азиатская",
 }
 
 # ----- Flow (moods / genres) -----
@@ -62,7 +80,7 @@ class DzPlaylist:
     tracks: List[DzTrack] = field(default_factory=list)
 
 
-class DeezerClient:
+class DeezerClient(DeezerExploreMixin):
     def __init__(
         self,
         arl: str,
@@ -1012,12 +1030,146 @@ class DeezerClient:
             return ""
 
     # ========================================================================
-    #  Explore
+    #  Genres / Charts / Explore
     # ========================================================================
 
+    def get_genres(self) -> List[dict]:
+        """Список музыкальных жанров (без «Все»)."""
+        cache_key = "_genres_cache"
+        cached = getattr(self, cache_key, None)
+        if cached and time.time() - cached[0] < max(self.cache_sec, 3600):
+            return cached[1]
+        out: List[dict] = []
+        try:
+            r = self.session.get(f"{API}/genre", timeout=20)
+            for it in (r.json().get("data") or []):
+                gid = it.get("id")
+                if gid is None or int(gid) == 0:
+                    continue
+                name = GENRE_RU.get(int(gid)) or (it.get("name") or "").strip()
+                if not name:
+                    continue
+                out.append({"id": int(gid), "name": name})
+        except Exception as e:
+            log.warning("get_genres: %s", e)
+        if out:
+            setattr(self, cache_key, (time.time(), out))
+        log.info("Deezer genres: %d", len(out))
+        return out
+
+    def get_chart_page(
+        self,
+        kind: str = "playlists",
+        genre_id: int = 0,
+        limit: int = 50,
+        index: int = 0,
+    ) -> Tuple[List[dict], int]:
+        """Чарты: kind = tracks | albums | playlists | artists | releases (свежие релизы).
+
+        Возвращает (элементы страницы, всего) — «всего» нужно для пагинации без пустых страниц.
+        """
+        kind = (kind or "playlists").strip().lower()
+        if kind not in ("tracks", "albums", "playlists", "artists", "releases"):
+            kind = "playlists"
+        gid = int(genre_id or 0)
+        limit = min(100, max(1, int(limit)))
+        index = max(0, int(index))
+        ck = (kind, gid, limit, index)
+        cache = self.__dict__.setdefault("_chart_cache", {})
+        hit = cache.get(ck)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1], hit[2]
+        path = "/editorial/0/releases" if kind == "releases" else f"/chart/{gid}/{kind}"
+        out: List[dict] = []
+        total = 0
+        try:
+            r = self.session.get(f"{API}{path}", params={"limit": limit, "index": index}, timeout=20)
+            j = r.json() or {}
+            total = int(j.get("total") or 0)
+            for it in (j.get("data") or []):
+                item_id = str(it.get("id") or "")
+                if not item_id:
+                    continue
+                if kind == "tracks":
+                    out.append({
+                        "id": item_id,
+                        "title": (it.get("title") or "").strip(),
+                        "artist": ((it.get("artist") or {}).get("name") or "").strip(),
+                        "duration": int(it.get("duration") or 0),
+                        "album": ((it.get("album") or {}).get("title") or "").strip(),
+                        "nb_tracks": 0,
+                    })
+                elif kind in ("albums", "releases"):
+                    out.append({
+                        "id": item_id,
+                        "title": (it.get("title") or "").strip(),
+                        "artist": ((it.get("artist") or {}).get("name") or "").strip(),
+                        "nb_tracks": int(it.get("nb_tracks") or 0),
+                        "release_date": it.get("release_date") or "",
+                    })
+                elif kind == "artists":
+                    out.append({
+                        "id": item_id,
+                        "title": (it.get("name") or "").strip(),
+                        "nb_tracks": 0,
+                    })
+                else:  # playlists
+                    nb = int(it.get("nb_tracks") or 0)
+                    title = (it.get("title") or "Playlist").strip()
+                    out.append({
+                        "id": item_id,
+                        "title": title,
+                        "nb_tracks": nb,
+                        "track_count": nb,
+                    })
+                    # запоминаем название — иначе «Текущий плейлист» станет «Плейлист 123»
+                    self.__dict__.setdefault("_pl_titles", {})[item_id] = title
+        except Exception as e:
+            log.warning("get_chart %s/%s: %s", gid, kind, e)
+            return out, 0          # ошибку не кэшируем
+        if not total:
+            total = index + len(out)
+        cache[ck] = (time.time(), out, total)
+        return out, total
+
+    def get_chart(
+        self,
+        kind: str = "playlists",
+        genre_id: int = 0,
+        limit: int = 50,
+        index: int = 0,
+    ) -> List[dict]:
+        return self.get_chart_page(kind, genre_id, limit, index)[0]
+
+    def playlist_title_cached(self, pl_id: str) -> str:
+        return (self.__dict__.get("_pl_titles") or {}).get(str(pl_id), "")
+
+    def get_editorial_selection(self, limit: int = 30) -> List[dict]:
+        """Редакционная подборка альбомов (editorial/0/selection)."""
+        out: List[dict] = []
+        try:
+            r = self.session.get(
+                f"{API}/editorial/0/selection",
+                params={"limit": min(100, max(1, limit))},
+                timeout=20,
+            )
+            for it in (r.json().get("data") or []):
+                aid = str(it.get("id") or "")
+                if not aid:
+                    continue
+                out.append({
+                    "id": aid,
+                    "title": (it.get("title") or "").strip(),
+                    "artist": ((it.get("artist") or {}).get("name") or "").strip(),
+                    "nb_tracks": int(it.get("nb_tracks") or 0),
+                    "release_date": it.get("release_date") or "",
+                })
+        except Exception as e:
+            log.warning("get_editorial_selection: %s", e)
+        return out
+
     def get_explore(self) -> List[DzPlaylist]:
-        # ~7 HTTP-запросов: кэшируем надолго, иначе каждая папка плейлиста открывается секунды
-        # и ресивер (таймаут ~5 с) показывает «No items found».
+        """Плейлисты глобального чарта (для обратной совместимости)."""
         ttl = max(self.cache_sec, 1800)
         ts, cached = self._explore_cache
         if cached and time.time() - ts < ttl:
@@ -1038,39 +1190,28 @@ class DeezerClient:
             return []
         out: List[DzPlaylist] = []
         seen = set()
-        try:
-            r = self.session.get(
-                f"{API}/chart/0/playlists", params={"limit": 50}, timeout=20
-            )
-            for it in (r.json().get("data") or []):
+        for it in self.get_chart("playlists", 0, limit=50):
+            pid = str(it.get("id") or "")
+            if pid and pid not in seen:
+                seen.add(pid)
+                out.append(DzPlaylist(
+                    id=pid,
+                    title=(it.get("title") or "Chart").strip(),
+                    track_count=int(it.get("nb_tracks") or it.get("track_count") or 0),
+                ))
+        # Добавляем по несколько плейлистов из основных жанров
+        for genre_id in (132, 116, 152, 113, 165, 85, 106, 129):
+            for it in self.get_chart("playlists", genre_id, limit=8):
                 pid = str(it.get("id") or "")
                 if pid and pid not in seen:
                     seen.add(pid)
                     out.append(DzPlaylist(
                         id=pid,
-                        title=(it.get("title") or "Chart").strip(),
-                        track_count=int(it.get("nb_tracks") or 0),
+                        title=(it.get("title") or "Playlist").strip(),
+                        track_count=int(it.get("nb_tracks") or it.get("track_count") or 0),
                     ))
-        except Exception as e:
-            log.warning("chart playlists: %s", e)
-        for genre_id in (132, 116, 152, 113, 165, 85):
-            try:
-                r = self.session.get(
-                    f"{API}/chart/{genre_id}/playlists",
-                    params={"limit": 10},
-                    timeout=15,
-                )
-                for it in (r.json().get("data") or []):
-                    pid = str(it.get("id") or "")
-                    if pid and pid not in seen:
-                        seen.add(pid)
-                        out.append(DzPlaylist(
-                            id=pid,
-                            title=(it.get("title") or "Playlist").strip(),
-                            track_count=int(it.get("nb_tracks") or 0),
-                        ))
-            except Exception:
-                continue
+        # Отбрасываем пустые (без треков) — иначе «каталоги без песен»
+        out = [pl for pl in out if pl.track_count > 0]
         log.info("Deezer explore: %d playlists", len(out))
         return out
 
@@ -1098,6 +1239,15 @@ class DeezerClient:
             for it in items:
                 sid = str(it.get("SNG_ID") or it.get("id") or "")
                 if sid == str(track_id) or not sid:
+                    try:   # длительность — чтобы знать, с какой скоростью ресивер расходует поток
+                        dur = int(it.get("DURATION") or it.get("duration") or 0)
+                        if dur > 0:
+                            cache = self.__dict__.setdefault("_dur_cache", {})
+                            if len(cache) > 3000:
+                                cache.clear()
+                            cache[str(track_id)] = dur
+                    except (TypeError, ValueError):
+                        pass
                     tok = it.get("TRACK_TOKEN") or it.get("track_token")
                     if not tok and it.get("FALLBACK"):
                         tok = it["FALLBACK"].get("TRACK_TOKEN")
@@ -1465,6 +1615,15 @@ class DeezerClient:
                     stall_lim = cdn.stall_sec
                     got_data = False    # первый кусок (ожидание ответа CDN) за «подвисание» не считаем
                     stalls = 0
+                    # скорость, нужная ресиверу: размер файла / длительность (с запасом 5 %), иначе — по формату
+                    _dur = (getattr(self, "_dur_cache", {}) or {}).get(str(track_id)) \
+                        or (getattr(self, "_dur_cache", {}) or {}).get(str(_tid)) or 0
+                    need_bps = (_total / _dur * 1.05) if (_total and _dur) else \
+                        _FMT_NEED_BPS.get(str(_fmt).upper(), 40_000)
+                    win_t0 = time.monotonic()
+                    win_wait = 0.0      # сколько в окне ждали данные от CDN
+                    win_bytes = 0
+                    slow_wins = 0
                     buf = b""
                     sent = 0            # байт отдано клиенту (кратно _cs) = точка докачки
                     block_index = 0
@@ -1505,6 +1664,45 @@ class DeezerClient:
                                                 cur_host = new_host
                                                 buf = b""
                                                 got_data = False
+                                                continue
+                                    # --- скорость CDN (см. CDN_SLOW_*): медленный поток без явных пауз
+                                    if got_data:
+                                        win_wait += wait
+                                        win_bytes += len(raw)
+                                    now_m = time.monotonic()
+                                    if now_m - win_t0 >= CDN_SLOW_WINDOW:
+                                        span = now_m - win_t0
+                                        busy = win_wait / span
+                                        rate = win_bytes / span
+                                        if got_data and busy >= CDN_SLOW_BUSY and rate < need_bps:
+                                            slow_wins += 1
+                                            cdn.report_failure(
+                                                cur_host, f"медленно {rate / 1024:.0f} КБ/с при нужных "
+                                                f"{need_bps / 1024:.0f}", STALL_WEIGHT)
+                                        else:
+                                            slow_wins = 0
+                                        win_t0, win_wait, win_bytes = now_m, 0.0, 0
+                                        if slow_wins >= CDN_SLOW_SWITCH:
+                                            slow_wins = 0
+                                            nxt = self._cdn_resume(
+                                                _tid, _fmt, _mime, _urls,
+                                                set(_failed) | {cur_host}, sent,
+                                                allow_failed=False,
+                                            )
+                                            if nxt is not None:
+                                                try:
+                                                    cur.close()
+                                                except Exception:
+                                                    pass
+                                                _failed.add(cur_host)
+                                                cur, cur_it, new_host = nxt
+                                                log.warning(
+                                                    "track %s: CDN %s медленнее воспроизведения — переключаемся "
+                                                    "на %s с %d байта", _tid, cur_host, new_host, sent)
+                                                cur_host = new_host
+                                                buf = b""
+                                                got_data = False
+                                                stalls = 0
                                                 continue
                                     got_data = True
                                     buf += raw

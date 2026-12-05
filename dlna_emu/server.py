@@ -702,13 +702,15 @@ class DLNAHandler(BaseHTTPRequestHandler):
         """Обложка трека: локальный файл (тег/folder.jpg) или стриминг."""
         svc = getattr(self.server, "covers", None)
         pool = getattr(self.server, kind, None) if acc else None
+        # ?hq=1 — крупная обложка для экранов телефона/браузера (ресиверу — как раньше, маленькая)
+        hq = "hq=1" in (urlparse(self.path).query or "").split("&")
         if pool is not None and hasattr(pool, "use"):
             with pool.use(acc):
-                res = svc.get(kind, ident) if svc else None
+                res = svc.get(kind, ident, hq=hq) if svc else None
         elif kind == "radio":
             res = svc.get(kind, ident, radio_wait=radio_wait) if svc else None
         else:
-            res = svc.get(kind, ident) if svc else None
+            res = svc.get(kind, ident, hq=hq) if svc else None
         if not res:
             self._send(404, b"no cover", "text/plain")
             return
@@ -1010,6 +1012,13 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 _t.remember_track_label("deezer", tr.id, tr.artist, tr.title)
         except Exception:
             pass
+        # Трек Flow — обычный трек Deezer: если он лежит на накопителе, отдаём файл (как для /stream/deezer/<id>).
+        # Сам механизм Flow (слоты, догрузка) не меняется; сбой подмены безопасен — играет поток.
+        try:
+            if self._try_usb_substitute(f"/stream/deezer/{tr.id}", self.command == "HEAD"):
+                return
+        except Exception:
+            log.debug("flow: подмена файлом с накопителя", exc_info=True)
         self._stream_deezer(tr.id)
 
     def _resolve_active_title(self, service: str, track_id: str, oid: str, prefix: str) -> str:
@@ -2392,6 +2401,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
                                     pid = object_id[len("yandex:wave:"):] or "default"
                                     ch = (ya._wave_cache.get(pid) or {}).get("tracks") or []
                                     child_count = len(ch) or 1
+                            elif object_id.startswith("savecur:"):
+                                title = getattr(tree, "SAVECUR_TITLE", "Сохранить, чтобы продолжить")
+                                child_count = 1
                             elif object_id.startswith("deezer:flowcfg:"):
                                 tail = object_id.split(":")[-1] or "Flow"
                                 title = "Flow" if tail in ("default", "flowcfg") else tail
@@ -2878,6 +2890,13 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     pl_folders = [f for f in pl_folders if f]
     # плейлисты нужны, даже если корни не заданы, а папка с .m3u указана
     files = FilesLibrary(roots, playlist_folders=pl_folders) if (roots or pl_folders) else None
+    if files is not None:
+        from .files_lib import parse_playlist_cfg
+        _pl_en, _pl_store, _pl_dirs = parse_playlist_cfg(files_cfg)
+        files.configure_playlists(
+            _pl_en, _pl_store,
+            os.path.join(os.path.dirname(os.path.abspath(config_path)) or ".", "playlists"), _pl_dirs,
+        )
 
     from .netstorage import NetStorageManager
     netstorage = NetStorageManager(cfg.get("network_storages") or [])
@@ -2924,15 +2943,7 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     # Настройки «Текущего плейлиста» (веб-панель → «Текущие плейлисты»)
     try:
         _cp = cfg.get("current_playlists") or {}
-        def _cp_bool(v, d):
-            if v is None:
-                return d
-            return v.lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
-        tree.configure_current(
-            max_folders=_cp.get("max_folders", 100),
-            skip_artist_repeats=_cp.get("skip_artist_repeats", 6),
-            skip_same_album=_cp_bool(_cp.get("skip_same_album"), True),
-        )
+        tree.configure_current(max_folders=_cp.get("max_folders", 100))
     except Exception as e:
         log.warning("current_playlists settings: %s", e)
     # «Последние плейлисты» (сколько помнить) и транслит названий для ресиверов
@@ -2980,7 +2991,18 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
     )
     description = build_description_xml(name, device_uuid, base_url)
 
-    httpd = ThreadingHTTPServer((host, port), DLNAHandler)
+    class _QuietDLNAServer(ThreadingHTTPServer):
+        """Ресивер / приложение часто обрывают соединение (смена трека, отмена загрузки обложки) — это не ошибка."""
+
+        def handle_error(self, request, client_address):   # noqa: D401
+            import sys
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+                log.debug("dlna: клиент %s оборвал соединение (%s)", client_address[0] if client_address else "?", exc)
+                return
+            super().handle_error(request, client_address)
+
+    httpd = _QuietDLNAServer((host, port), DLNAHandler)
     try:
         tree.set_format_probe(
             float(4.0 if server_cfg.get("format_probe_timeout") in (None, "") else server_cfg.get("format_probe_timeout")),
@@ -3077,6 +3099,11 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
             announce_ip=announce_ip,
             ssdp=ssdp,
         )
+        try:                                     # фоновая проверка токенов площадок (протух — видно в панели и приложении)
+            from . import auth_watch
+            auth_watch.ensure_started()
+        except Exception:
+            log.exception("auth_watch")
         try:
             web_httpd = webui.start_webui(host, web_port)
             log.info("Web UI: http://%s:%s", announce_ip, web_port)

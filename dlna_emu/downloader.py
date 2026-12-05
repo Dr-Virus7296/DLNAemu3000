@@ -725,6 +725,9 @@ class DownloadManager:
             if tagger.is_tagged(path):
                 return                                      # теги текущей версии уже вшиты
             old_ver = tagger.marker_version(path)           # '' — тегов нет; иначе — обновляем теги без перекачки
+            hints = dict(hints or {})
+            if job.get("kind") == "track" and job.get("page_url") and not hints.get("page_url"):
+                hints["page_url"] = job["page_url"]          # страница трека → тег SOURCE
             meta, cover = tagger.collect(site, tid, self._get_client(site), hints)
             if not meta.get("title") and not meta.get("artist"):
                 with self._clock:

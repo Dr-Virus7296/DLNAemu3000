@@ -43,6 +43,24 @@ class LocalPlaylist:
     tracks: List[LocalStation] = field(default_factory=list)
 
 
+def parse_playlist_cfg(files_cfg: dict) -> Tuple[bool, str, List[str]]:
+    """config.yaml → files.playlists {enabled, store} + files.playlists_folder → (включены, 'emulator'|'folder', папки).
+
+    По умолчанию локальные плейлисты ВЫКЛЮЧЕНЫ. store: emulator — .m3u8 лежат в папке эмулятора (рядом с config.yaml),
+    folder — в каталоге, который задан в files.playlists_folder (пусто — под корнями USB, как раньше).
+    """
+    pc = (files_cfg or {}).get("playlists")
+    pc = pc if isinstance(pc, dict) else {}
+    en = str(pc.get("enabled", False)).strip().lower() in ("1", "true", "yes", "on")
+    store = str(pc.get("store") or "emulator").strip().lower()
+    if store not in ("emulator", "folder"):
+        store = "emulator"
+    folders = (files_cfg or {}).get("playlists_folder") or (files_cfg or {}).get("playlists_folders") or []
+    if isinstance(folders, str):
+        folders = [ln.strip() for ln in folders.replace(",", "\n").splitlines()]
+    return en, store, [f for f in folders if f]
+
+
 def mime_for(path: str) -> str:
     ext = Path(path).suffix.lower()
     return {
@@ -124,7 +142,24 @@ class FilesLibrary:
         self._pl_cache: Dict[str, LocalPlaylist] = {}
         self._pl_list: Optional[List[LocalPlaylist]] = None
         self._pl_ts: float = 0.0
+        # локальные плейлисты: server.py выставляет из config (по умолчанию выключены)
+        self.pl_enabled: bool = True
+        self.pl_store: str = "folder"
+        self.pl_emu_dir: Optional[Path] = None
         self.set_playlist_folders(playlist_folders or [])
+
+    def configure_playlists(self, enabled: bool, store: str, emu_dir, folders) -> None:
+        """Применить настройки локальных плейлистов (на лету, из веб-админки)."""
+        self.pl_enabled = bool(enabled)
+        self.pl_store = store if store in ("emulator", "folder") else "emulator"
+        self.pl_emu_dir = Path(emu_dir) if emu_dir else None
+        self.set_playlist_folders(folders or [])
+
+    def _pl_dirs(self) -> List[Path]:
+        """Папки, где лежат и куда сохраняются плейлисты (с учётом режима хранения)."""
+        if self.pl_store == "emulator" and self.pl_emu_dir is not None:
+            return [self.pl_emu_dir]
+        return list(self.playlist_folders)
 
     def set_playlist_folders(self, folders) -> None:
         """Задать папки с плейлистами (можно на лету, из веб-админки)."""
@@ -237,6 +272,8 @@ class FilesLibrary:
         Результат кэшируется на PL_CACHE_SEC — Browse списка и открытие плейлиста
         не сканируют диск заново (на роутере с USB обход дерева занимает секунды).
         """
+        if not self.pl_enabled:
+            return []
         now = time.time()
         if not force and self._pl_list is not None and (now - self._pl_ts) < self.PL_CACHE_SEC:
             return self._pl_list
@@ -245,7 +282,7 @@ class FilesLibrary:
 
         def scan(base: Path, max_depth: int) -> None:
             if not base.is_dir():
-                log.warning("playlists folder not found: %s", base)
+                (log.debug if base == self.pl_emu_dir else log.warning)("playlists folder not found: %s", base)
                 return
             for dirpath, dirnames, filenames in os.walk(base):
                 dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -261,8 +298,9 @@ class FilesLibrary:
                 if len(found) > 500:
                     return
 
-        if self.playlist_folders:
-            for folder in self.playlist_folders:
+        pl_dirs = self._pl_dirs()
+        if pl_dirs:
+            for folder in pl_dirs:
                 scan(folder, 3)
         else:
             for root in self.roots:
@@ -283,7 +321,7 @@ class FilesLibrary:
         self._pl_list = playlists
         self._pl_ts = now
         log.info("USB playlists: %d (%s)", len(playlists),
-                 ", ".join(str(f) for f in self.playlist_folders) or "roots")
+                 ", ".join(str(f) for f in pl_dirs) or "roots")
         return playlists
 
     def get_playlist(self, pid: str) -> Optional[LocalPlaylist]:
@@ -315,6 +353,9 @@ class FilesLibrary:
         """
         roots = [r for r in self.roots if r.is_dir()]
         if not path:
+            if not roots:
+                return {"path": "", "parent": None, "dirs": [], "files": [],
+                        "error": "Корни USB не найдены или накопитель не подключён (Настройки → Локальные файлы → roots)"}
             if len(roots) == 1:
                 path = str(roots[0])
             else:
@@ -386,8 +427,9 @@ class FilesLibrary:
 
     def playlist_write_dir(self) -> Optional[Path]:
         """Куда сохранять новые плейлисты: первая playlists_folder, иначе <корень>/playlists."""
-        if self.playlist_folders:
-            return self.playlist_folders[0]
+        pl_dirs = self._pl_dirs()
+        if pl_dirs:
+            return pl_dirs[0]
         for r in self.roots:
             if r.is_dir():
                 return r / "playlists"
@@ -400,6 +442,8 @@ class FilesLibrary:
 
     def save_playlist(self, title: str, items: List[str], pid: str = "") -> Tuple[Optional[LocalPlaylist], str]:
         """Сохранить плейлист как .m3u8 (абсолютные пути). pid — перезапись существующего."""
+        if not self.pl_enabled:
+            return None, "Включите в настройках локальные плейлисты!"
         title = (title or "").strip()
         if not title:
             return None, "Укажите название плейлиста"
