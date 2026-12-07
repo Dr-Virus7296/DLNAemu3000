@@ -1156,25 +1156,30 @@ class OnkyoManager:
 
         Если ресивер уже в нужном состоянии, на PWR01/PWR00 он эхо не шлёт, и ждать ответ бессмысленно
         (так же жалуются в Home Assistant). Поэтому сначала спрашиваем PWRQSTN — на него отвечают всегда.
+
+        Включение: PWR01 идемпотентна, поэтому шлём её без ожидания эхо и повторяем каждые ~4 с, пока PWRQSTN
+        не покажет PWR01 (из Network Standby ресивер просыпается медленно и первые команды может проглотить).
         """
         q = c.power_query()
         if q is not None and c.state.power == want:
             return q                                   # уже в нужном состоянии
-        resp = c.power_on() if want else c.power_off()
-        if resp is not None:
-            return resp
-        # эхо не пришло — проверяем фактическое состояние
-        q = c.power_query()
-        if q is not None and c.state.power == want:
-            return q
-        if want and q is not None:
-            # запасной путь: выбор входа тоже будит ресивер из Network Standby (замечено на других моделях;
-            # на вашей не проверено) — пробуем один раз
-            c.select_net()
+        if not want:
+            resp = c.power_off()
+            if resp is not None:
+                return resp
+            q = c.power_query()
+            if q is not None and c.state.power is False:
+                return q
+            return None
+        end, last = time.time() + 20.0, 0.0
+        while time.time() < end:
+            if time.time() - last >= 4.0:
+                c.raw("!1PWR01", wait=False)
+                last = time.time()
             time.sleep(1.0)
             q = c.power_query()
             if q is not None and c.state.power:
-                log.info("power_on: PWR01 не сработал, ресивер включился через выбор входа (SLI2B)")
+                self._power_on_at = time.time()
                 return q
         return None
 
@@ -1268,8 +1273,12 @@ class OnkyoManager:
             if name in ("power_on", "power_off"):
                 resp = self._set_power(c, name == "power_on")
             elif name == "power_toggle":
-                st = c.query_status()
-                resp = self._set_power(c, not st.power)
+                q = c.power_query()                    # полный таймаут, а не быстрый опрос ~0.6 с
+                cur = bool(c.state.power) if q is not None else False   # молчит -> считаем, что в standby
+                if cur and time.time() - getattr(self, "_power_on_at", 0.0) < 10.0:
+                    resp = q                           # только что включили — повторное нажатие не выключает
+                else:
+                    resp = self._set_power(c, not cur)
             elif name == "vol_up":
                 resp = c.volume_up()
                 # Some models ack with MVL, some only with "OK"/nothing — force refresh
