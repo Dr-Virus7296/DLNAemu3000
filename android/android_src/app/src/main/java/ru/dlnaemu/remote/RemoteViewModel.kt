@@ -357,7 +357,8 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun prev() = cmd("prev")
     fun toggleShuffle() = cmd("shuffle")
     fun toggleRepeat() = cmd("repeat")
-    fun togglePower() = cmd("power_toggle")
+    // в standby шлём идемпотентное power_on (повторное нажатие не выключит ресивер, пока он просыпается)
+    fun togglePower() = cmd(if (device.value == Device.RX && now.value.standby) "power_on" else "power_toggle")
     fun toggleMute() {
         now.update { it.copy(mute = !(it.mute ?: false)) }
         cmd("mute_toggle")
