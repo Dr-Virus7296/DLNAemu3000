@@ -17,6 +17,9 @@ log = logging.getLogger("dlna_emu.files")
 AUDIO_EXT = {
     ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma",
     ".aiff", ".ape", ".wv", ".mpc",
+    # форматы, которые ресивер обычно не знает: играют только при включённом перекодировании
+    # (Настройки → Сервер → «Кодировать в FLAC / MP3»)
+    ".aif", ".dsf", ".dff", ".tta", ".tak", ".mp4", ".m4b",
 }
 PLAYLIST_EXT = {".m3u", ".m3u8"}
 
@@ -72,6 +75,17 @@ def mime_for(path: str) -> str:
         ".opus": "audio/ogg",
         ".wav": "audio/wav",
         ".wma": "audio/x-ms-wma",
+        ".aiff": "audio/aiff",
+        ".aif": "audio/aiff",
+        ".ape": "audio/x-ape",
+        ".wv": "audio/x-wavpack",
+        ".mpc": "audio/x-musepack",
+        ".mp4": "audio/mp4",
+        ".m4b": "audio/mp4",
+        ".dsf": "audio/x-dsf",
+        ".dff": "audio/x-dff",
+        ".tta": "audio/x-tta",
+        ".tak": "audio/x-tak",
     }.get(ext, "application/octet-stream")
 
 

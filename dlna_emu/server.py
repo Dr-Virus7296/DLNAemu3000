@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import hashlib
+import http.client
 import re
+import secrets
 import socket
 import threading
 import time
@@ -22,6 +25,7 @@ from .zaycev_client import ZaycevClient
 from . import radio_proxy
 from . import translit as _translit
 from . import tagstream as _tagstream
+from . import transcode as _transcode
 from .akniga_client import AknigaClient
 from .promodj_client import PromoDjClient
 from .radio_m3u import RadioLibrary
@@ -272,6 +276,28 @@ def _extract_search_query(criteria: str) -> str:
     return ""
 
 
+# Старые DLNA-клиенты могут не переваривать длинные ObjectID (а у файлов это весь путь в %XX).
+# Наружу по DLNA отдаём короткие, внутри эмулятора (веб, API) ID остаются прежними.
+_SHORT_IDS: dict = {}
+_LONG_ID_RE = re.compile(r'\b(id|parentID)="(files?:[^"]*)"')
+
+
+def _shorten_ids(didl: str) -> str:
+    def fix(m):
+        long_id = m.group(2)
+        kind = "d" if long_id.startswith("files:") else "f"
+        short = kind + "-" + hashlib.md5(long_id.encode("utf-8")).hexdigest()[:16]
+        _SHORT_IDS[short] = long_id
+        return f'{m.group(1)}="{short}"'
+    return _LONG_ID_RE.sub(fix, didl)
+
+
+# Перекодирование стримингов и радио: эмулятор берёт поток у самого себя и при необходимости гонит через ffmpeg.
+# Заголовок с одноразовым ключом помечает такой внутренний запрос и несёт IP настоящего плеера.
+_INTERNAL_HDR = "X-Dlna-Emu-Internal"
+_INTERNAL_KEY = secrets.token_hex(16)
+
+
 class DLNAHandler(BaseHTTPRequestHandler):
     server_version = "DLNA-emu/0.1"
     protocol_version = "HTTP/1.1"
@@ -455,10 +481,16 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
     # ---------- HTTP verb handling ------------------------------------
 
+    _tc_internal = False
+
     def do_HEAD(self):
         self.do_GET(head_only=True)
 
     def do_GET(self, head_only: bool = False):
+        key, _, real_ip = (self.headers.get(_INTERNAL_HDR) or "").partition(" ")
+        self._tc_internal = key == _INTERNAL_KEY
+        if self._tc_internal and real_ip:
+            self.client_address = (real_ip, self.client_address[1])
         path = urlparse(self.path).path
         client_ip = self.client_address[0] if self.client_address else ""
         is_stream = (not head_only) and path.startswith("/stream/")
@@ -468,14 +500,21 @@ class DLNAHandler(BaseHTTPRequestHandler):
             return self._do_GET_impl(head_only=head_only)
         finally:
             self._tag_filter_teardown()
-            if is_stream and client_ip:
+            if is_stream and client_ip and not self._tc_internal:
                 try:
                     end_active_stream(client_ip)
                 except Exception:
                     pass
 
+    _tc_force: Optional[str] = None      # 'flac' | 'mp3' — ссылка вида /stream/file/<путь>/tc.flac
+
     def _do_GET_impl(self, head_only: bool = False):
         path = urlparse(self.path).path
+        self._tc_force = None
+        _m_tc = _transcode.URL_SUFFIX_RE.match(path)
+        if _m_tc and _m_tc.group("base").startswith("/stream/"):
+            path = _m_tc.group("base")
+            self._tc_force = _m_tc.group("kind")
         self._trace("HEAD" if head_only else "GET",
                     cover=path.startswith("/cover/"))
         if path in ("/", "/description.xml", "/DeviceDescription.xml"):
@@ -534,6 +573,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 pass
 
         if self._try_usb_substitute(path, head_only):
+            return
+
+        if not head_only and self._transcode_remote(path):
             return
 
         m = re.match(r"^/stream/radio/([^/]+)/(\d+)$", path)
@@ -796,6 +838,10 @@ class DLNAHandler(BaseHTTPRequestHandler):
         """Отдать файл с USB. False — файл не открылся ДО отправки заголовков (можно играть площадку);
         True — ответ начат/отдан (дальше только лог)."""
         from .files_lib import mime_for
+        _kind = None if self._tc_internal else (
+            self._tc_force or _transcode.get().decide(client_ip, os.path.basename(path), path))
+        if _kind and self._serve_transcoded(lambda: _transcode.get().open(path, _kind), _kind, tag or path, client_ip):
+            return True
         try:
             size = os.path.getsize(path)
             fh = open(path, "rb")
@@ -865,6 +911,228 @@ class DLNAHandler(BaseHTTPRequestHandler):
             else:
                 log.info("USB-стрим %s: отдан целиком %d Б за %.1f с (Range=%s)", tag, sent, time.time() - t0, rng_h)
             return True
+
+    def _serve_transcoded(self, opener, kind: str, tag: str, client_ip: str = "") -> bool:
+        """Отдать трек, перекодированный ffmpeg «на лету» (kind: 'flac' | 'mp3').
+
+        False — перекодировать не удалось ДО отправки заголовков (нет ffmpeg, он ничего не отдал):
+        вызывающий отдаёт файл как есть. True — ответ отдан или начат. Длина заранее неизвестна, поэтому
+        chunked без Range (перемотки у такого потока нет)."""
+        tc = _transcode.get()
+        mime = _transcode.MIME.get(kind, "application/octet-stream")
+        if not tc.ffmpeg:
+            log.error("перекодирование «%s» → %s: ffmpeg не найден — отдаём как есть "
+                      "(Настройки → Сервер → путь к ffmpeg)", tag, kind)
+            return False
+        if self.command == "HEAD":
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return True
+        proc = opener()
+        if not proc or not proc.stdout:
+            return False
+
+        def _kill() -> None:
+            try:
+                proc.kill()
+            except Exception:                               # noqa: BLE001
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:                               # noqa: BLE001
+                pass
+
+        try:
+            first = proc.stdout.read1(64 * 1024)
+        except Exception:                                   # noqa: BLE001
+            first = b""
+        if not first:
+            _kill()
+            log.warning("перекодирование «%s» → %s: ffmpeg ничего не отдал (формат не читается?) — отдаём как есть",
+                        tag, kind)
+            return False
+        sent = 0
+        t0 = time.time()
+        log.info("перекодирование «%s» → %s для %s", tag, kind.upper(), client_ip or "?")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Connection", "close")
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunk = first
+            while chunk:
+                self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
+                self.wfile.write(chunk)
+                self.wfile.write(b"\r\n")
+                sent += len(chunk)
+                chunk = proc.stdout.read1(64 * 1024)
+            self.wfile.write(b"0\r\n\r\n")
+            log.info("перекодирование «%s»: отдано %d Б за %.1f с", tag, sent, time.time() - t0)
+        except self._CONN_ERRORS:
+            log.info("перекодирование «%s»: ресивер закрыл соединение (%d Б, %.1f с)", tag, sent, time.time() - t0)
+        except Exception as e:                              # noqa: BLE001
+            log.warning("перекодирование «%s»: %s", tag, e)
+        finally:
+            _kill()
+        return True
+
+    _DIDL_RES_RE = re.compile(r'<res protocolInfo="[^"]*"([^>]*)>([^<]*)</res>')
+    _TC_URL_RE = re.compile(r"^(?P<host>https?://[^/]+)(?P<path>/stream/(?P<kind>file|local|net)/(?P<rest>.+))$")
+    TC_DIDL_BUDGET = 3.0     # сек на проверку кодеков (m4a / ogg / wma …) при открытии одной папки
+
+    def _transcode_remote(self, path: str) -> bool:
+        """Перекодирование всего, что не лежит в файлах (стриминги, радио, аудиокниги), по тем же
+        настройкам и списку IP. False — перекодировать нечего, запрос идёт обычным путём."""
+        tc = _transcode.get()
+        if self._tc_internal or not tc.active or not tc.ffmpeg or not path.startswith("/stream/"):
+            return False
+        if path.startswith(("/stream/file/", "/stream/local/", "/stream/net/")):
+            return False                                    # у них своя проверка
+        ip = self.client_address[0]
+        need_flac = tc.flac and tc._device_ok(tc.flac_devices, ip)
+        need_mp3 = tc.mp3 and tc._device_ok(tc.mp3_devices, ip)
+        rng = self.headers.get("Range") or ""
+        if not (need_flac or need_mp3) or (rng and not rng.startswith("bytes=0-")):
+            return False
+
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection("127.0.0.1" if host in ("", "0.0.0.0") else host, port, timeout=120)
+        try:
+            hdrs = {_INTERNAL_HDR: f"{_INTERNAL_KEY} {ip}",
+                    "User-Agent": self.headers.get("User-Agent") or ""}
+            conn.request("GET", self.path, headers=hdrs)
+            resp = conn.getresponse()
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if resp.status != 200 or ctype.startswith(("text/", "application/vnd.apple")):
+                return False
+            head = resp.read(16)
+            b0, b1 = (head + b"\0\0")[:2]
+            mp4 = head[4:8] == b"ftyp"
+            adts = b0 == 0xFF and (b1 & 0xF6) == 0xF0
+            other = mp4 or adts or head.startswith((b"OggS", b"RIFF", b"FORM"))
+            native = not other and (
+                head.startswith((b"fLaC", b"ID3")) or (b0 == 0xFF and (b1 & 0xE6) == 0xE2)
+                or "mpeg" in ctype or "flac" in ctype)
+            live = path.startswith(("/stream/radio/", "/stream/vt/"))
+
+            class _Replay:                                  # прочитанное начало + остаток ответа
+                buf = head
+
+                def read(self, n=-1):
+                    if self.buf:
+                        out, self.buf = self.buf, b""
+                        return out
+                    return resp.read(n)
+
+                def close(self):
+                    resp.close()
+
+            if native:
+                if live or self.headers.get("Icy-MetaData"):
+                    return False                            # обычный путь: с названиями треков радио
+                self.send_response(200)
+                self.send_header("Content-Type", ctype or "audio/mpeg")
+                length = resp.getheader("Content-Length")
+                if length:
+                    self.send_header("Content-Length", length)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                reader = _Replay()
+                try:
+                    while True:
+                        chunk = reader.read(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except self._CONN_ERRORS:
+                    pass
+                return True
+
+            if live:
+                # эфир бесконечный: идёт в ffmpeg напрямую
+                if not (need_mp3 and (adts or "aac" in ctype or "ogg" in ctype)):
+                    return False
+                return self._serve_transcoded(
+                    lambda: tc.open_from_reader(_Replay(), _transcode.KIND_MP3), _transcode.KIND_MP3, path, ip)
+
+            # обычный трек: сначала целиком во временный файл — так читается любой контейнер
+            tmp = tc.net_file("cloud" + path, _Replay)
+            if not tmp:
+                return False
+            cls = _transcode.classify_codec(tc.probe(tmp)[0])
+            kind = (_transcode.KIND_FLAC if cls == "lossless" and need_flac else
+                    _transcode.KIND_MP3 if cls == "lossy" and need_mp3 else None)
+            if not kind:
+                return False
+            return self._serve_transcoded(lambda: tc.open(tmp, kind), kind, path, ip)
+        except self._CONN_ERRORS:
+            return False
+        except Exception as e:                              # noqa: BLE001
+            log.warning("перекодирование %s: %s", path, e)
+            return False
+        finally:
+            conn.close()
+
+    def _transcode_didl(self, didl: str) -> str:
+        """Заявить ресиверу то, что он реально получит: у треков, которые мы перекодируем для этого
+        устройства, в списке — audio/flac или audio/mpeg и ссылка вида …/tc.flac (ресиверы, выбирающие
+        декодер по расширению ссылки, не увидят «.m4a»). Сам поток перекодируется и без этого — по IP."""
+        tc = _transcode.get()
+        if not didl or not tc.active or "/stream/" not in didl:
+            return didl
+        ip = self.client_address[0] if self.client_address else ""
+        deadline = time.time() + self.TC_DIDL_BUDGET
+        late: list = []
+
+        def fix(m: "re.Match") -> str:
+            import html as _html
+            url = _html.unescape(m.group(2))
+            um = self._TC_URL_RE.match(url)
+            if not um or url.endswith(("/tc.flac", "/tc.mp3")):
+                return m.group(0)
+            kind_src = um.group("kind")
+            name = unquote(um.group("rest"))
+            path = ""
+            if kind_src in ("file", "local"):
+                p = self._resolve_local_file(um.group("rest"))
+                path = str(p) if p else ""
+            ext_probe = bool(path) and time.time() < deadline
+            if kind_src == "net":
+                sid, _, nrel = um.group("rest").partition("/")
+                try:
+                    from .netstorage import norm_rel
+                    nrel = norm_rel(unquote(nrel))
+                except Exception:                           # noqa: BLE001
+                    nrel = unquote(nrel)
+                kind = tc.decide_net(ip, nrel, f"{sid}/{nrel}")
+            else:
+                kind = tc.decide(ip, name, path, probe=ext_probe)
+            if path and not ext_probe and os.path.splitext(name)[1].lower() in _transcode.EXT_PROBE:
+                late.append(path)                           # не успели — проверим в фоне, в следующий раз будет точнее
+            if not kind:
+                return m.group(0)
+            if kind == _transcode.KIND_FLAC:
+                proto = "http-get:*:audio/flac:DLNA.ORG_PN=FLAC;DLNA.ORG_OP=00;DLNA.ORG_CI=1"
+            else:
+                proto = "http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=00;DLNA.ORG_CI=1"
+            new_url = escape(url + "/tc." + kind)
+            return f'<res protocolInfo="{proto}"{m.group(1)}>{new_url}</res>'
+
+        out = self._DIDL_RES_RE.sub(fix, didl)
+        if late:
+            def warm(paths=tuple(late)) -> None:
+                for p in paths:
+                    try:
+                        tc.probe(p)
+                    except Exception:                       # noqa: BLE001
+                        pass
+            threading.Thread(target=warm, name="tc-warm", daemon=True).start()
+        return out
 
     def _stream_radio(self, pid: str, index: int):
         radio: RadioLibrary = self.server.radio  # type: ignore
@@ -2096,6 +2364,19 @@ class DLNAHandler(BaseHTTPRequestHandler):
             return
 
         mime = mime_for(rel)
+        _tc = _transcode.get()
+        _ip = self.client_address[0] if self.client_address else ""
+        _key = f"{sid}/{rel}"
+        _tmp = ""
+        if _tc.net_wanted(_ip, rel) and _key not in _tc._net_codec:
+            # m4a / mp4 / ogg / wma: что внутри, видно только в самом файле — качаем его во временный
+            # (дальше ffmpeg читает его с диска, поэтому работают и файлы с индексом в конце)
+            try:
+                _sz = st.size_of(rel)
+            except Exception:                               # noqa: BLE001
+                _sz = None
+            _tmp = _tc.net_file(_key, lambda: st.open_read(rel, 0, None), _sz)
+        _kind = self._tc_force or _tc.decide_net(_ip, rel, _key)
         try:
             client_ip = self.client_address[0] if self.client_address else ""
             title = rel.rsplit("/", 1)[-1] if rel else "?"
@@ -2104,6 +2385,20 @@ class DLNAHandler(BaseHTTPRequestHandler):
             )
         except Exception:
             pass
+        if _kind and _tc.ffmpeg:
+            if _tc.net_needs_file(rel):
+                _tmp = _tmp or _tc.net_file(_key, lambda: st.open_read(rel, 0, None))
+                _opener = (lambda: _tc.open(_tmp, _kind)) if _tmp else (lambda: None)
+            else:
+                # без Range и размера: исходник читается подряд и уходит в ffmpeg (stdin)
+                def _opener():
+                    try:
+                        return _tc.open_from_reader(st.open_read(rel, 0, None), _kind)
+                    except Exception as e:                  # noqa: BLE001
+                        log.warning("net stream %s/%s: %s", st.name, rel, e)
+                        return None
+            if self._serve_transcoded(_opener, _kind, f"{st.name}/{rel}", client_ip):
+                return
         try:
             size = st.size_of(rel)
         except Exception as e:
@@ -2170,9 +2465,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
         finally:
             reader.close()
 
-    def _stream_local_path(self, encoded: str):
+    def _resolve_local_file(self, encoded: str):
+        """/stream/file/<…> и /stream/local/<…> → Path существующего разрешённого файла (или None)."""
         from urllib.parse import unquote as _uq
-        from .files_lib import mime_for
         files = getattr(self.server, "files", None)
         raw = _uq(encoded)
         path = None
@@ -2183,6 +2478,12 @@ class DLNAHandler(BaseHTTPRequestHandler):
             p = Path(raw)
             if p.is_file() and (str(p).startswith("/tmp/mnt/") or str(p).startswith("/opt/")):
                 path = p
+        return path
+
+    def _stream_local_path(self, encoded: str):
+        from .files_lib import mime_for
+        files = getattr(self.server, "files", None)
+        path = self._resolve_local_file(encoded)
         if not path or not path.is_file():
             self._send(404, b"file not found", "text/plain")
             return
@@ -2212,6 +2513,10 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 client_ip, svc, title, track_id=str(path.name),
                 cover=cover, path=str(path),
             )
+            _kind = self._tc_force or _transcode.get().decide(client_ip, path.name, str(path))
+            if _kind and self._serve_transcoded(
+                    lambda: _transcode.get().open(str(path), _kind), _kind, path.name, client_ip):
+                return
             size = path.stat().st_size
             mime = mime_for(str(path))
 
@@ -2322,6 +2627,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
         try:
             if action == "Browse":
                 object_id = _xml_arg(body, "ObjectID") or "0"
+                object_id = _SHORT_IDS.get(object_id, object_id)
                 flag = _xml_arg(body, "BrowseFlag") or "BrowseDirectChildren"
                 start = int(_xml_arg(body, "StartingIndex") or "0")
                 count = int(_xml_arg(body, "RequestedCount") or "50")
@@ -2428,7 +2734,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         n, total = 1, 1
                 else:
                     didl, n, total = tree.browse(object_id, start, count)
-                    didl = self._reconcile(tree, didl)
+                    didl = self._transcode_didl(self._reconcile(tree, didl))
                 try:
                     upd = int(getattr(tree, "system_update_id", 1) or 1)
                 except Exception:
@@ -2439,7 +2745,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     _human(object_id), flag, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(_translit.translit_didl(didl))}</Result>"
+                    f"<Result>{escape(_shorten_ids(_translit.translit_didl(didl)))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     f"<UpdateID>{upd}</UpdateID>"
@@ -2449,6 +2755,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
             if action == "Search":
                 container_id = _xml_arg(body, "ContainerID") or "0"
+                container_id = _SHORT_IDS.get(container_id, container_id)
                 criteria = _xml_arg(body, "SearchCriteria") or ""
                 start = int(_xml_arg(body, "StartingIndex") or "0")
                 count = int(_xml_arg(body, "RequestedCount") or "50")
@@ -2478,14 +2785,14 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     return
 
                 didl, n, total = tree.search(container_id, query, start, count)
-                didl = self._reconcile(tree, didl)
+                didl = self._transcode_didl(self._reconcile(tree, didl))
                 trace_log.debug(
                     "[%s] <- Search cid=%s q=%r n=%d total=%d",
                     self.client_address[0] if self.client_address else "?",
                     container_id, query, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(_translit.translit_didl(didl))}</Result>"
+                    f"<Result>{escape(_shorten_ids(_translit.translit_didl(didl)))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     "<UpdateID>1</UpdateID>"
@@ -2800,13 +3107,14 @@ def run_server(cfg: dict, config_path: str = "config.yaml") -> None:
         enabled=bool(dm_enabled),
     )
 
+    _transcode.configure(cfg)       # кодирование на лету (FLAC / MP3) для ресиверов
     ak_enabled = ak_cfg.get("enabled", True)
     if isinstance(ak_enabled, str):
         ak_enabled = ak_enabled.lower() in ("1", "true", "yes", "on")
     akniga = AknigaClient(
         cache_sec=int(ak_cfg.get("cache_sec") or 600),
         enabled=bool(ak_enabled),
-        ffmpeg=str(ak_cfg.get("ffmpeg") or ""),
+        ffmpeg=_transcode.configured_ffmpeg(cfg),   # Настройки → Сервер (старый akniga.ffmpeg — запасной)
         chapter_kbps=int(ak_cfg.get("chapter_kbps") or 128),
         section_books_per_chunk=int(ak_cfg.get("section_books_per_chunk") or 500),
     )

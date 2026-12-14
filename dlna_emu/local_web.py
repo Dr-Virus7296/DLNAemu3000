@@ -86,6 +86,71 @@ html.lp-show #lp-bar{display:flex}
 #lp-q a:hover{background:var(--card)}
 #lp-q a.cur{color:var(--acc);font-weight:600}
 @media(max-width:640px){#lp-bar .lp-vol,#lp-bar .lp-hide-m{display:none}#lp-bar .lp-art{width:44px;height:44px}}
+/* ---- «Текст» (караоке) на вкладке «Этот браузер»: те же классы, что на плеере ресивера, чтобы скины красили одинаково ---- */
+.lpp-lc{display:flex;flex-direction:column;height:min(62vh,640px);min-height:340px;padding:0 !important;overflow:hidden;position:relative}
+.lpp-lc.auto-h{height:auto;min-height:0;overflow:visible}
+.lpp-tabs{display:flex;align-items:center;gap:6px;padding:12px;border-bottom:1px solid var(--line)}
+.lpp-tabs button[data-tab]{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:10px;
+  font:inherit;font-size:13.5px;cursor:pointer}
+.lpp-tabs button[data-tab]:hover{color:var(--text)}
+.lpp-tabs button[data-tab].on{color:var(--text);background:var(--card2);border-color:var(--line2)}
+.lpp-panel{display:none;flex:1;min-height:0;flex-direction:column}
+.lpp-panel.on{display:flex}
+.lpp-lc.auto-h .lpp-panel.on{flex:none}
+.lpp-full{margin-left:auto;display:grid;place-items:center;width:38px;height:38px;padding:0 !important;border-radius:10px !important;
+  background:transparent;border:1px solid var(--line2);color:var(--text);cursor:pointer}
+.lpp-full[hidden]{display:none}
+.lpp-full svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.qhead{padding:10px 16px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
+.qhead .qht{flex:1 1 160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qlist{flex:1;overflow-y:auto;scrollbar-width:thin}
+.lpp-lc.auto-h .qlist{flex:none;overflow:visible;max-height:none}
+.qlist[hidden],.lpp-cat[hidden]{display:none}
+.qi{display:flex;gap:12px;align-items:center;padding:9px 16px;border-bottom:1px solid var(--line)}
+.qi .qa{width:46px;height:46px;border-radius:8px;object-fit:cover;background:var(--card2);flex:none}
+.qi .qt{min-width:0}
+.qi .qn{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qi .qs{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qi .qd{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--muted);flex:none}
+.qi.cur{background:var(--card2)}
+.qi.pl{cursor:pointer}
+.qi.pl:hover{background:var(--card2)}
+.qi.pl:hover .qx::before{content:'\25b6'}
+.qi .qx{width:18px;flex:none;text-align:center;font-size:11px;color:var(--muted);font-family:var(--mono)}
+.lpp-lc .lpp-cat{flex:none;min-height:120px;border-radius:0;background:var(--card)}
+.qbtns{display:flex;gap:8px;margin-left:auto;align-items:center;justify-content:flex-end}
+.qhead .qbtn{flex:none;font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer;white-space:nowrap}
+.qhead .qbtn:hover{background:var(--card2)}
+.qi .qa.ph{display:grid;place-items:center;color:var(--muted);font-size:18px}
+.lyr{flex:1 1 0;min-height:0;overflow-y:auto;position:relative;padding:30vh 28px;scrollbar-width:thin}
+.lyr .msg{color:var(--muted);text-align:center;font-size:14px;padding:6px 0}
+.ln{font-size:24px;font-weight:700;line-height:1.3;margin:16px 0;color:color-mix(in srgb,var(--text) 30%,transparent);
+  transition:color .3s,transform .3s;transform-origin:left center}
+.ln.gap{font-size:16px;margin:10px 0}
+.ln.on{transform:scale(1.04);color:transparent;-webkit-text-fill-color:transparent;
+  background:linear-gradient(90deg,var(--text) var(--p,0%),color-mix(in srgb,var(--text) 38%,transparent) var(--p,0%));
+  -webkit-background-clip:text;background-clip:text}
+.lyr.plain{padding:22px 28px}
+.lyr.plain .ln{font-size:17px;font-weight:500;color:var(--text);opacity:.92;margin:8px 0;transform:none}
+.lyr-foot{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-top:1px solid var(--line);
+  font-family:var(--mono);font-size:11px;color:var(--muted)}
+.lyr-off{display:flex;align-items:center;gap:6px}
+.lyr-off button{width:28px;height:28px;border-radius:50%;border:1px solid var(--line2);background:transparent;color:var(--text);
+  cursor:pointer;padding:0;font-size:15px;line-height:1}
+.lyr-off button:hover{background:var(--card2)}
+.lyr-off span{min-width:58px;text-align:center}
+.lpp-lc.full{position:fixed;inset:0;z-index:95;height:auto !important;max-height:none;border-radius:0;margin:0;background:var(--card)}
+.lpp-lc.full .lyr{padding:28vh 8vw}
+.lpp-lc.full .ln{font-size:clamp(28px,3.6vw,52px)}
+.lpp-lc.full .ln.gap{font-size:22px}
+.lpp-lc.full .lyr.plain{padding:6vh 8vw}
+.lpp-lc:fullscreen{background:var(--card)}
+.lpp-lc.full .lpp-tabs button[data-tab]{display:none}
+.lpp-lc.full .lpp-full{width:46px;height:46px}
+.lpp-lc.full .lpp-full svg{width:22px;height:22px}
+@media(max-width:820px){.lpp-lc{height:72vh}}
+@media(max-width:700px){.lpp-tabs{padding:10px 8px;gap:4px;overflow-x:auto}.lpp-tabs button[data-tab]{padding:8px 12px;white-space:nowrap}.lyr{padding:16vh 18px}.lyr.plain{padding:16px 18px}.ln{font-size:21px;margin:13px 0}.lyr-foot{padding:8px 12px}}
+@media(prefers-reduced-motion:reduce){.ln,.ln.on{transition:none}}
 """
 
 SWITCH_HTML = ""   # переключателя «Где играть» больше нет: решает открытая вкладка «Воспроизведения»
@@ -114,16 +179,34 @@ LISTEN_BODY = r"""
     </div>
   </div>
 </section>
-<section class="card"><h3 style="margin:0 0 8px">Очередь</h3><div class="lpp-q" id="lpp-q"><span class="muted">Пусто</span></div></section>
-<section class="card"><h3 style="margin:0 0 8px">Каталоги</h3>
-  <iframe class="lpp-cat auto-h" id="lpp-cat" src="/browse?embed=1&amp;local=1" title="Каталоги"></iframe></section>
+<section class="card lpp-lc" id="lpp-lc">
+  <div class="lpp-tabs">
+    <button type="button" class="on" data-tab="lyrics">Текст</button>
+    <button type="button" data-tab="queue">Каталоги</button>
+    <button type="button" class="lpp-full" id="lpp-full" title="Текст песни во весь экран (Esc — выйти)" aria-label="Текст во весь экран"><svg viewBox="0 0 24 24"><polyline points="4 9 4 4 9 4"/><polyline points="20 9 20 4 15 4"/><polyline points="4 15 4 20 9 20"/><polyline points="20 15 20 20 15 20"/></svg></button>
+  </div>
+  <div class="lpp-panel on" id="lp-p-lyrics">
+    <div class="lyr" id="lyr"><div class="msg">Ожидаю трек…</div></div>
+    <div class="lyr-foot">
+      <span id="lyr-src"></span>
+      <span class="lyr-off" id="lyr-offbox" style="visibility:hidden" title="Сдвиг текста относительно музыки">
+        <button type="button" id="lyr-m">&#8249;</button><span id="lyr-off">0,0 с</span><button type="button" id="lyr-p">&#8250;</button>
+      </span>
+    </div>
+  </div>
+  <div class="lpp-panel" id="lp-p-queue">
+    <div class="qhead"><span class="qht" id="lpp-qhead">Очередь пуста</span><div class="qbtns"><button type="button" class="qbtn" id="lpp-qbrowse" title="Каталоги: папки и треки">&#128193; Каталоги</button></div></div>
+    <div class="qlist" id="lpp-q"><span class="muted" style="padding:10px 16px">Пусто</span></div>
+    <iframe class="lpp-cat auto-h" id="lpp-cat" hidden data-src="/browse?embed=1&amp;local=1" title="Каталоги"></iframe>
+  </div>
+</section>
 <script>
 (function(){
   function $(i){return document.getElementById(i);}
   function L(){return window.DLNALocal;}
   function fmt(s){s=Math.max(0,Math.floor(s||0));var m=Math.floor(s/60),h=Math.floor(m/60);s=s%60;
     return (h?h+':'+String(m%60).padStart(2,'0'):m)+':'+String(s).padStart(2,'0');}
-  var drag=false;
+  var drag=false,tabNow='lyrics',qBrowse=false,qHeadTxt='';
   function draw(){
     var l=L();if(!l)return;var st=l.state(),it=st.item;
     $('lpp-play').innerHTML=st.paused?'<svg viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="none"/></svg>':'<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></svg>';
@@ -131,8 +214,8 @@ LISTEN_BODY = r"""
     $('lpp-one').hidden=st.rep!=='one';
     $('lpp-vol').value=Math.round(st.vol*100);
     if(!it){$('lpp-t').textContent='Ничего не играет';$('lpp-art').style.display='none';$('lpp-ph').style.display='';
-      $('lpp-cur').textContent='0:00';$('lpp-dur').textContent='0:00';$('lpp-q').innerHTML='<span class="muted">Пусто</span>';
-      $('lpp-q').removeAttribute('data-sig');return;}
+      $('lpp-cur').textContent='0:00';$('lpp-dur').textContent='0:00';$('lpp-q').innerHTML='<span class=\"muted\" style=\"padding:10px 16px\">Пусто</span>';
+      qHeadTxt='Очередь пуста';if(!qBrowse)$('lpp-qhead').textContent=qHeadTxt;$('lpp-q').removeAttribute('data-sig');return;}
     $('lpp-t').textContent=it.title||'—';
     $('lpp-s').textContent=[it.artist,it.album||st.title].filter(Boolean).join(' · ')+(it.live?' · ● эфир':'');
     var a=$('lpp-art');if(st.cover){if(a.getAttribute('src')!==st.cover)a.src=st.cover;a.style.display='';$('lpp-ph').style.display='none';}
@@ -141,8 +224,25 @@ LISTEN_BODY = r"""
     if(!drag&&st.d>0)$('lpp-seek').value=Math.round(st.t/st.d*1000);
     $('lpp-seek').disabled=!!it.live;
     var q=$('lpp-q');if(q.getAttribute('data-sig')!==st.sig){q.setAttribute('data-sig',st.sig);q.innerHTML='';
-      st.q.forEach(function(x,ix){var e=document.createElement('a');e.className=ix===st.i?'cur':'';
-        e.textContent=(ix+1)+'. '+(x.artist?x.artist+' — ':'')+(x.title||'');e.onclick=function(){L().playAt(ix);};q.appendChild(e);});}
+      qHeadTxt=(st.title?st.title+' \u00b7 ':'')+'трек '+(st.i+1)+' из '+st.q.length;if(!qBrowse)$('lpp-qhead').textContent=qHeadTxt;
+      var curRow=null;
+      st.q.forEach(function(x,ix){
+        var row=document.createElement('div');row.className='qi'+(ix===st.i?' cur':' pl');
+        if(ix!==st.i)row.onclick=function(){L().playAt(ix);};
+        var nx=document.createElement('div');nx.className='qx';nx.textContent=ix===st.i?'\u25b6':'';row.appendChild(nx);
+        var cv=x.cover?(x.cover.indexOf('/cover/')===0?'/api/local/cover?p='+enc(x.cover):x.cover):'',im;
+        function ph(){var d=document.createElement('div');d.className='qa ph';d.textContent='\u266A';return d;}
+        if(cv){im=document.createElement('img');im.className='qa';im.alt='';im.referrerPolicy='no-referrer';im.src=cv;
+          im.onerror=function(){if(im.parentNode)im.parentNode.replaceChild(ph(),im);};}
+        else im=ph();
+        var tx=document.createElement('div');tx.className='qt';
+        var n=document.createElement('div');n.className='qn';n.textContent=x.title||'';
+        var sm=document.createElement('div');sm.className='qs';sm.textContent=[x.artist,x.album].filter(Boolean).join(' \u00b7 ');
+        tx.appendChild(n);tx.appendChild(sm);row.appendChild(im);row.appendChild(tx);
+        if(x.duration){var d=document.createElement('div');d.className='qd';d.textContent=fmt(x.duration);row.appendChild(d);}
+        q.appendChild(row);if(ix===st.i)curRow=row;
+      });
+      if(curRow&&tabNow==='queue')q.scrollTop=Math.max(0,curRow.offsetTop-q.clientHeight/2+curRow.offsetHeight/2);}
   }
   document.addEventListener('dlna-lp',draw);
   $('lpp-play').onclick=function(){L()&&L().toggle();};
@@ -156,6 +256,126 @@ LISTEN_BODY = r"""
   sk.addEventListener('change',function(){L()&&L().seekFrac(sk.value/1000);drag=false;});
   $('lpp-vol').addEventListener('input',function(){L()&&L().vol(this.value/100);});
   setTimeout(draw,0);setInterval(draw,1000);
+
+  /* ---------------- текст / караоке (как на вкладке ресивера) ---------------- */
+  var lyr=$('lyr'),LS={key:'',lines:[],synced:false,idx:-1,off:0,noAuto:0};
+  function enc(x){return encodeURIComponent(x||'');}
+  function fmtOff(o){var t=(Math.round(o*10)/10);return (t>0?'+':'')+t.toFixed(1).replace('.',',')+' \u0441';}
+  function setTxt(id,t){var e=$(id);if(e)e.textContent=t||'';}
+  ['wheel','touchmove','pointerdown'].forEach(function(ev){
+    lyr.addEventListener(ev,function(){LS.noAuto=Date.now()+4000;},{passive:true});});
+  function lyrMsg(t){lyr.className='lyr';lyr.innerHTML='';var d=document.createElement('div');d.className='msg';d.textContent=t;lyr.appendChild(d);
+    LS.lines=[];LS.synced=false;LS.idx=-1;$('lyr-offbox').style.visibility='hidden';}
+  function offKey(){return 'lpp-off:'+LS.key;}
+  function showOff(){$('lyr-off').textContent=fmtOff(LS.off);}
+  function loadOff(){LS.off=0;try{var v=parseFloat(localStorage.getItem(offKey()));if(!isNaN(v))LS.off=v;}catch(e){}showOff();}
+  function saveOff(){try{if(LS.off)localStorage.setItem(offKey(),String(LS.off));else localStorage.removeItem(offKey());}catch(e){}showOff();}
+  $('lyr-m').addEventListener('click',function(){LS.off=Math.round((LS.off-0.5)*10)/10;saveOff();});
+  $('lyr-p').addEventListener('click',function(){LS.off=Math.round((LS.off+0.5)*10)/10;saveOff();});
+  function renderLyrics(res,canSync){
+    LS.lines=[];LS.idx=-1;lyr.innerHTML='';
+    if(!res||!res.ok){lyrMsg((res&&res.error)||'Не удалось получить текст');setTxt('lyr-src','');return;}
+    if(!res.found){lyrMsg('Текст не найден');setTxt('lyr-src','');return;}
+    if(res.instrumental){lyrMsg('Инструментал');setTxt('lyr-src','Текст: '+res.source);return;}
+    setTxt('lyr-src','Текст: '+res.source+(res.synced?'':' \u00b7 без таймкодов'));
+    if(res.synced&&res.synced.length&&canSync){
+      LS.synced=true;lyr.className='lyr';
+      res.synced.forEach(function(p){
+        var d=document.createElement('div'),txt=p[1]||'';
+        d.className='ln'+(txt?'':' gap');d.textContent=txt||'\u266A';
+        lyr.appendChild(d);LS.lines.push({t:p[0],txt:txt,el:d});
+      });
+      $('lyr-offbox').style.visibility='visible';
+    }else if(res.plain){
+      LS.synced=false;lyr.className='lyr plain';
+      res.plain.split(/\r?\n/).forEach(function(l){var d=document.createElement('div');d.className='ln';d.textContent=l||'\u00a0';lyr.appendChild(d);});
+      $('lyr-offbox').style.visibility='hidden';
+    }else lyrMsg('Текст не найден');
+  }
+  function loadLyrics(it,key,dur){
+    lyrMsg('Ищу текст…');setTxt('lyr-src','');
+    if(!it.title){lyrMsg('Нет названия трека');return;}
+    if(it.live){lyrMsg('Для радио/потока текст недоступен');return;}
+    fetch('/api/lyrics?artist='+enc(it.artist)+'&title='+enc(it.title)+'&album='+enc(it.album)+'&duration='+Math.round(dur||0),{cache:'no-store'})
+      .then(function(r){return r.json();}).then(function(res){if(key!==LS.key)return;renderLyrics(res,true);karaoke(true);})
+      .catch(function(){if(key!==LS.key)return;lyrMsg('Не удалось получить текст');});
+  }
+  function activeIdx(t){var a=LS.lines,lo=0,hi=a.length-1,r=-1;
+    while(lo<=hi){var mid=(lo+hi)>>1;if(a[mid].t<=t){r=mid;lo=mid+1;}else hi=mid-1;}return r;}
+  function scrollToLine(i,instant){
+    if(i<0||!LS.lines[i])return;var el=LS.lines[i].el;
+    lyr.scrollTo({top:el.offsetTop-lyr.clientHeight/2+el.offsetHeight/2,behavior:instant?'auto':'smooth'});
+  }
+  /* 10 раз в секунду: смена трека → новый текст; подсветка строки и заливка слева направо */
+  function karaoke(force){
+    var l=L();if(!l)return;var st=l.state(),it=st.item;
+    var key=it?((it.artist||'')+'|'+(it.title||'')+'|'+(it.stream||'')):'';
+    if(key!==LS.key){
+      LS.key=key;
+      if(!it){lyrMsg('Ожидаю трек…');setTxt('lyr-src','');return;}
+      loadOff();loadLyrics(it,key,st.d||it.duration||0);return;
+    }
+    if(!it||!LS.synced||!LS.lines.length)return;
+    var t=st.t-LS.off,i=activeIdx(t);
+    if(i!==LS.idx||force){
+      LS.idx=i;
+      for(var k=0;k<LS.lines.length;k++)LS.lines[k].el.classList.toggle('on',k===i);
+      if(i>=0&&Date.now()>LS.noAuto)scrollToLine(i,false);
+    }
+    if(i>=0){
+      var cur=LS.lines[i],nxt=LS.lines[i+1],dur=st.d||it.duration||0;
+      var gap=nxt?(nxt.t-cur.t):Math.max(2,(dur||cur.t+4)-cur.t);
+      var span=Math.min(Math.max(gap,0.5),Math.max(1.5,cur.txt.length*0.12));
+      var p=Math.max(0,Math.min(1,(t-cur.t)/span));
+      cur.el.style.setProperty('--p',(p*100).toFixed(1)+'%');
+    }
+  }
+
+
+  /* «Очередь» ⇄ «Каталоги»: как на плеере ресивера — показывается что-то одно, а не обе сразу */
+  function setBrowse(on){
+    qBrowse=on;var f=$('lpp-cat');
+    $('lpp-q').hidden=on;f.hidden=!on;
+    $('lpp-qbrowse').innerHTML=on?'\u21a9 К очереди':'&#128193; Каталоги';
+    $('lpp-qhead').textContent=on?'Выберите источник, папку или трек':qHeadTxt;
+    if(on&&!f.getAttribute('src'))f.setAttribute('src',f.getAttribute('data-src'));
+    if(!on){var q=$('lpp-q'),c=q.querySelector('.qi.cur');if(c)q.scrollTop=Math.max(0,c.offsetTop-q.clientHeight/2+c.offsetHeight/2);}
+  }
+  $('lpp-qbrowse').addEventListener('click',function(){setBrowse(!qBrowse);});
+  /* вкладки «Текст» / «Каталоги» — как на плеере ресивера */
+  function openTab(name){
+    tabNow=name;
+    Array.prototype.forEach.call(document.querySelectorAll('.lpp-tabs button[data-tab]'),function(x){x.classList.toggle('on',x.getAttribute('data-tab')===name);});
+    ['lyrics','queue'].forEach(function(t){$('lp-p-'+t).classList.toggle('on',t===name);});
+    $('lpp-lc').classList.toggle('auto-h',name==='queue');
+    $('lpp-full').hidden=(name!=='lyrics');
+    if(name!=='lyrics'&&$('lpp-lc').classList.contains('full'))lyrFull(false);
+    if(name==='queue'){
+      var q=$('lpp-q'),c=q.querySelector('.qi.cur');if(c)q.scrollTop=Math.max(0,c.offsetTop-q.clientHeight/2+c.offsetHeight/2);
+    }else if(LS&&LS.idx>=0)setTimeout(function(){scrollToLine(LS.idx,true);},60);
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.lpp-tabs button[data-tab]'),function(b){
+    b.addEventListener('click',function(){openTab(b.getAttribute('data-tab'));});});
+  /* текст во весь экран */
+  function lyrFull(on){
+    var rp=$('lpp-lc');if(!rp)return;
+    if(on===undefined)on=!rp.classList.contains('full');
+    rp.classList.toggle('full',on);document.documentElement.style.overflow=on?'hidden':'';
+    var b=$('lpp-full');if(b){b.title=on?'Свернуть (Esc)':'Текст песни во весь экран (Esc — выйти)';
+      b.innerHTML=on?'<svg viewBox="0 0 24 24"><polyline points="9 4 9 9 4 9"/><polyline points="15 4 15 9 20 9"/><polyline points="9 20 9 15 4 15"/><polyline points="15 20 15 15 20 15"/></svg>'
+                    :'<svg viewBox="0 0 24 24"><polyline points="4 9 4 4 9 4"/><polyline points="20 9 20 4 15 4"/><polyline points="4 15 4 20 9 20"/><polyline points="20 15 20 20 15 20"/></svg>';}
+    try{
+      if(on&&rp.requestFullscreen&&!document.fullscreenElement)rp.requestFullscreen().catch(function(){});
+      else if(!on&&document.fullscreenElement)document.exitFullscreen().catch(function(){});
+    }catch(e){}
+    if(LS.idx>=0)setTimeout(function(){scrollToLine(LS.idx,true);},120);
+  }
+  $('lpp-full').addEventListener('click',function(){lyrFull();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape'){var rp=$('lpp-lc');if(rp&&rp.classList.contains('full'))lyrFull(false);}});
+  document.addEventListener('fullscreenchange',function(){var rp=$('lpp-lc');
+    if(!document.fullscreenElement&&rp&&rp.classList.contains('full'))lyrFull(false);});
+  window.addEventListener('resize',function(){if(LS.idx>=0)scrollToLine(LS.idx,true);});
+  setInterval(function(){karaoke(false);},100);
 })();
 </script>
 """

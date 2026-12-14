@@ -3466,6 +3466,26 @@ def _settings_body(flash: str = "") -> str:
 
     log_level = str(cfg.get("log_level") or "info").lower()
 
+    # кодирование на лету (FLAC / MP3) и путь к ffmpeg — вкладка «Сервер»
+    import shutil as _shutil
+    from . import transcode as _transcode
+    _tc_cfg = server.get("transcode") if isinstance(server.get("transcode"), dict) else {}
+    _tc_flac = str(_tc_cfg.get("flac")).lower() in ("1", "true", "yes", "on")
+    _tc_mp3 = str(_tc_cfg.get("mp3")).lower() in ("1", "true", "yes", "on")
+    _tc_flac_dev = ", ".join(_transcode.parse_devices(_tc_cfg.get("flac_devices")))
+    _tc_mp3_dev = ", ".join(_transcode.parse_devices(_tc_cfg.get("mp3_devices")))
+    try:
+        _tc_kbps = int(_tc_cfg.get("mp3_kbps") or 320)
+    except (TypeError, ValueError):
+        _tc_kbps = 320
+    _tc_kbps_opts = "".join(
+        '<option value="%d"%s>%d kbps%s</option>' % (k, " selected" if k == _tc_kbps else "", k,
+                                                    " (лучшее качество)" if k == 320 else "")
+        for k in sorted({128, 160, 192, 256, 320, _tc_kbps}))
+    _ffmpeg_val = _transcode.configured_ffmpeg(cfg)
+    _ffmpeg_found = _transcode.resolve_ffmpeg(_ffmpeg_val)
+    _ffmpeg_in_path = bool(_shutil.which("ffmpeg"))
+
     def _b(v, default=False):
         if isinstance(v, str):
             return v.lower() in ("1", "true", "yes", "on")
@@ -3483,7 +3503,7 @@ def _settings_body(flash: str = "") -> str:
             )
         return f'<select name="{name}">' + "".join(opts) + "</select>"
 
-    def _chk(name, label, checked, hint: str = ""):
+    def _chk(name, label, checked, hint: str = "", attrs: str = ""):
         h = (
             f'<span class="muted" style="font-size:12px;margin-left:6px">{hint}</span>'
             if hint else ""
@@ -3492,7 +3512,7 @@ def _settings_body(flash: str = "") -> str:
             f'<label style="display:flex;align-items:center;gap:8px;'
             f'color:var(--text);font-size:14px;margin:8px 0">'
             f'<input type="checkbox" name="{name}" value="1"'
-            f'{" checked" if checked else ""} style="width:auto">'
+            f'{" checked" if checked else ""} style="width:auto" {attrs}>'
             f"{html.escape(label)}{h}</label>"
         )
 
@@ -3501,9 +3521,9 @@ def _settings_body(flash: str = "") -> str:
     return f"""
 <form method="POST" action="/settings">
 
-<details class="settings-spoiler">
+<details class="settings-spoiler" id="sec-server">
   <summary>Сервер</summary>
-  <div class="settings-body">
+  <div class="settings-body settings-nest">
 <label>Имя DLNA-сервера</label>
   <input name="name" value="{html.escape(str(server.get("name") or "DLNA-emu"))}">
   <label>Адрес прослушивания</label>
@@ -3512,24 +3532,139 @@ def _settings_body(flash: str = "") -> str:
   <label>Порт DLNA (для ресивера)</label>
   <input name="dlna_port" type="number" min="1" max="65535"
          value="{html.escape(str(server.get("port") or 8200))}">
-  <label>IP для анонса (LAN IP роутера, пусто — автоопределение)</label>
-  <input name="announce_ip" value="{html.escape(str(server.get("announce_ip") or ""))}"
-         placeholder="192.168.1.1">
-  </div>
-</details>
-
-
-<details class="settings-spoiler">
-  <summary>Веб-панель</summary>
-  <div class="settings-body">
-{_chk("web_enabled", "Включить веб-панель",
+  {_chk("web_enabled", "Включить веб-панель",
         _b(web.get("enabled"), True),
         "после выключения страница станет недоступна — вернуть только правкой config.yaml")}
   <label>Порт веб-панели</label>
   <input name="web_port" type="number" min="1" max="65535"
          value="{html.escape(str(web.get("port") or 8088))}">
+  <label>IP для анонса (LAN IP роутера, пусто — автоопределение)</label>
+  <input name="announce_ip" value="{html.escape(str(server.get("announce_ip") or ""))}"
+         placeholder="192.168.1.1">
+
+  <label>Путь к ffmpeg (пусто — искать в $PATH)</label>
+  <input name="ffmpeg_path" id="ffmpeg-path" value="{html.escape(_ffmpeg_val)}" placeholder="/opt/bin/ffmpeg">
+  <p class="muted" style="margin-top:4px;font-size:12px">
+    ffmpeg нужен для <b>akniga.org</b> (главы аудиокниг) и для <b>кодирования треков на лету</b> в форматы,
+    понятные ресиверу (опции ниже).
+    <span class="badge {'ok' if _ffmpeg_found else 'off'}">{html.escape(('найден: ' + _ffmpeg_found) if _ffmpeg_found else 'не найден')}</span>
+  </p>
+
+  <div id="tc-err" style="display:none;color:#e5484d;font-size:13px;margin:10px 0"></div>
+
+  {_chk("tc_flac", "Кодировать в FLAC — lossless-форматы, которые отличаются от FLAC", _tc_flac,
+        attrs='onchange="tcToggle()"')}
+  <p class="muted" style="margin:0 0 6px;font-size:12.5px">
+    Если ваш ресивер не поддерживает форматы <b>M4A (ALAC), MP4, DSD (DSF, DFF), APE, WavPack (WV), WAV, AIFF, TTA, TAK,
+    WMA Lossless</b> и FLAC внутри OGG, то эмулятор на лету сконвертирует трек в FLAC. Контейнеры m4a / mp4 / ogg / wma
+    могут нести и обычное сжатое звучание (AAC, MP3, Vorbis…): эмулятор сам смотрит, что внутри, и в FLAC превращает
+    только настоящий lossless — MP3 в m4a за lossless не считается.
+  </p>
+  <div id="tc-flac-dev" style="display:{'block' if _tc_flac else 'none'}">
+    <label>Только для устройств (IP через запятую; пусто — для всех ресиверов)</label>
+    <input name="tc_flac_devices" value="{html.escape(_tc_flac_dev)}" placeholder="192.168.1.50, 192.168.1.51">
+  </div>
+
+  {_chk("tc_mp3", "Кодировать в MP3 — HQ-форматы, которые отличаются от MP3", _tc_mp3,
+        attrs='onchange="tcToggle()"')}
+  <p class="muted" style="margin:0 0 6px;font-size:12.5px">
+    Если ваш ресивер не поддерживает форматы <b>OGG (Vorbis), Opus, WMA, AAC (в том числе AAC внутри M4A / MP4),
+    Musepack (MPC), MP2, AC3</b>, то эмулятор на лету сконвертирует трек в MP3 320 kbps. Если внутри m4a / mp4 лежит
+    MP3 — он просто переупаковывается в MP3 без потери качества.
+  </p>
+  <div id="tc-mp3-dev" style="display:{'block' if _tc_mp3 else 'none'}">
+    <label>Битрейт MP3</label>
+    <select name="tc_mp3_kbps">{_tc_kbps_opts}</select>
+    <label>Только для устройств (IP через запятую; пусто — для всех ресиверов)</label>
+    <input name="tc_mp3_devices" value="{html.escape(_tc_mp3_dev)}" placeholder="192.168.1.50, 192.168.1.51">
+  </div>
+  <p class="muted" style="margin:8px 0 0;font-size:12px">
+    Перекодированный поток идёт без перемотки. Файлы m4a / mp4 / ogg / wma на сетевых хранилищах (WebDAV / FTP)
+    перед проверкой формата скачиваются во временный файл (до 300 МБ), поэтому такой трек стартует с задержкой;
+    в списке папки его формат уточняется после первого проигрывания.
+  </p>
+  <script>
+  function tcToggle(){{
+    var f=document.querySelector('input[name=tc_flac]'),m=document.querySelector('input[name=tc_mp3]');
+    document.getElementById('tc-flac-dev').style.display=f&&f.checked?'block':'none';
+    document.getElementById('tc-mp3-dev').style.display=m&&m.checked?'block':'none';
+  }}
+  (function(){{
+    var form=document.querySelector('form[action="/settings"]');
+    if(!form)return;
+    form.addEventListener('submit',function(e){{
+      var f=form.querySelector('input[name=tc_flac]'),m=form.querySelector('input[name=tc_mp3]');
+      var p=document.getElementById('ffmpeg-path'),err=document.getElementById('tc-err');
+      if(((f&&f.checked)||(m&&m.checked))&&p&&!p.value.trim()&&!{'true' if _ffmpeg_in_path else 'false'}){{
+        e.preventDefault();
+        err.textContent='Ошибка — укажите путь до ffmpeg: он нужен для кодирования на лету.';
+        err.style.display='block';
+        var d=document.getElementById('sec-server');if(d)d.open=true;
+        p.focus();err.scrollIntoView({{block:'center'}});
+      }}else{{err.style.display='none';}}
+    }});
+  }})();
+  </script>
+
+{_chk("translit_enabled", "Писать русские названия латиницей (для ресиверов)",
+        _b((cfg.get("translit") or {}).get("enabled") if isinstance(cfg.get("translit"), dict) else cfg.get("translit"), False),
+        "«тринадцать карат - как дела» → «trinadcat karat - kak dela»")}
+  <p class="muted" style="margin-top:4px;font-size:12px">
+    Касается папок, названий треков, исполнителей и альбомов, которые видит ресивер, в том числе
+    тегов внутри самих файлов и потоков (USB и стриминги: ID3 в MP3, теги FLAC и M4A) — они
+    подменяются «на лету» при отдаче, файлы не меняются. В веб-панели названия остаются как есть.
+    Применяется сразу; если ресивер держит старые названия в кэше — выйдите из папки и зайдите снова
+    (текущий трек подхватит транслит со следующего запуска).
+  </p>
+
+<details class="settings-spoiler">
+  <summary>Обложки</summary>
+  <div class="settings-body">
+{_chk("covers_radio", "Обложки для радиостанций",
+        _b(covers.get("radio"), True),
+        "логотип из m3u (tvg-logo) или значок с инициалами")}
+  {_chk("covers_radio_nowplaying", "Радио: обложка играющего трека",
+        _b(covers.get("radio_nowplaying"), True),
+        "по ICY-названию ищется обложка (Deezer/iTunes); только для станции, которую слушают")}
+  {_chk("covers_enabled", "Отдавать обложки в DLNA",
+        _b(covers.get("enabled"), True))}
+  {_chk("covers_dlna_profile", "DLNA-профиль для обложек",
+        _b(covers.get("dlna_profile"), False),
+        "добавляет dlna:profileID=\"JPEG_TN\" — нужно не всем ресиверам")}
+  <label>Максимальный размер после сжатия, КБ</label>
+  <input name="covers_max_kb" type="number" min="64" max="16384"
+         value="{html.escape(str(covers.get("max_kb") or 2048))}">
+  <label>Максимальная сторона, px (0 — без ресайза)</label>
+  <input name="covers_max_px" type="number" min="0" max="4096"
+         value="{html.escape(str(covers.get("max_px", 600) or 0))}">
+  <label>Записей в кэше</label>
+  <input name="covers_cache_items" type="number" min="4" max="512"
+         value="{html.escape(str(covers.get("cache_items") or 48))}">
   </div>
 </details>
+
+<details class="settings-spoiler">
+  <summary>Логи и трассировка</summary>
+  <div class="settings-body">
+<label>Уровень логирования</label>
+  {_sel("log_level", log_level, [
+      ("debug",   "DEBUG — всё, включая тела SOAP/DIDL"),
+      ("info",    "INFO — обычный (рекомендуется)"),
+      ("warning", "WARNING — только проблемы"),
+      ("error",   "ERROR — только ошибки"),
+  ])}
+  {_chk("trace_enabled", "Логировать DLNA-трафик от ресиверов",
+        _b(trace.get("enabled"), True),
+        "логгер dlna_emu.trace: Browse / Search / Range / UA")}
+  {_chk("trace_covers", "Показывать /cover/* на уровне INFO",
+        _b(trace.get("covers"), False),
+        "по умолчанию они идут на DEBUG, чтобы не забивать буфер")}
+  </div>
+</details>
+  </div>
+</details>
+
+
 
 
 <details class="settings-spoiler">
@@ -3746,24 +3881,6 @@ def _settings_body(flash: str = "") -> str:
 }})();
 </script>
 
-<details class="settings-spoiler">
-  <summary>Логи и трассировка</summary>
-  <div class="settings-body">
-<label>Уровень логирования</label>
-  {_sel("log_level", log_level, [
-      ("debug",   "DEBUG — всё, включая тела SOAP/DIDL"),
-      ("info",    "INFO — обычный (рекомендуется)"),
-      ("warning", "WARNING — только проблемы"),
-      ("error",   "ERROR — только ошибки"),
-  ])}
-  {_chk("trace_enabled", "Логировать DLNA-трафик от ресиверов",
-        _b(trace.get("enabled"), True),
-        "логгер dlna_emu.trace: Browse / Search / Range / UA")}
-  {_chk("trace_covers", "Показывать /cover/* на уровне INFO",
-        _b(trace.get("covers"), False),
-        "по умолчанию они идут на DEBUG, чтобы не забивать буфер")}
-  </div>
-</details>
 
 
 <details class="settings-spoiler">
@@ -3823,9 +3940,10 @@ def _settings_body(flash: str = "") -> str:
   <div class="settings-body">
 {_chk("ak_enabled", "Включить akniga.org",
         _b(ak.get("enabled"), True))}
-  <label>Путь к ffmpeg (пусто — искать в $PATH)</label>
-  <input name="ak_ffmpeg" value="{html.escape(str(ak.get("ffmpeg") or ""))}"
-         placeholder="/opt/bin/ffmpeg">
+  <p class="muted" style="margin-top:8px;font-size:12px">
+    Для глав нужен ffmpeg — путь к нему задаётся в <b>Настройки → Сервер</b>.
+    {'<span class="badge off">ffmpeg не найден</span>' if not _ffmpeg_found else ''}
+  </p>
   <label>Битрейт глав, kbps</label>
   <input name="ak_chapter_kbps" type="number" min="32" max="320"
          value="{html.escape(str(ak.get("chapter_kbps") or 128))}">
@@ -4038,48 +4156,8 @@ def _settings_body(flash: str = "") -> str:
 </details>
 
 
-<details class="settings-spoiler">
-  <summary>Транслит</summary>
-  <div class="settings-body">
-{_chk("translit_enabled", "Писать русские названия латиницей (для ресиверов)",
-        _b((cfg.get("translit") or {}).get("enabled") if isinstance(cfg.get("translit"), dict) else cfg.get("translit"), False),
-        "«тринадцать карат - как дела» → «trinadcat karat - kak dela»")}
-  <p class="muted" style="margin-top:4px;font-size:12px">
-    Касается папок, названий треков, исполнителей и альбомов, которые видит ресивер, в том числе
-    тегов внутри самих файлов и потоков (USB и стриминги: ID3 в MP3, теги FLAC и M4A) — они
-    подменяются «на лету» при отдаче, файлы не меняются. В веб-панели названия остаются как есть.
-    Применяется сразу; если ресивер держит старые названия в кэше — выйдите из папки и зайдите снова
-    (текущий трек подхватит транслит со следующего запуска).
-  </p>
-  </div>
-</details>
 
 
-<details class="settings-spoiler">
-  <summary>Обложки</summary>
-  <div class="settings-body">
-{_chk("covers_radio", "Обложки для радиостанций",
-        _b(covers.get("radio"), True),
-        "логотип из m3u (tvg-logo) или значок с инициалами")}
-  {_chk("covers_radio_nowplaying", "Радио: обложка играющего трека",
-        _b(covers.get("radio_nowplaying"), True),
-        "по ICY-названию ищется обложка (Deezer/iTunes); только для станции, которую слушают")}
-  {_chk("covers_enabled", "Отдавать обложки в DLNA",
-        _b(covers.get("enabled"), True))}
-  {_chk("covers_dlna_profile", "DLNA-профиль для обложек",
-        _b(covers.get("dlna_profile"), False),
-        "добавляет dlna:profileID=\"JPEG_TN\" — нужно не всем ресиверам")}
-  <label>Максимальный размер после сжатия, КБ</label>
-  <input name="covers_max_kb" type="number" min="64" max="16384"
-         value="{html.escape(str(covers.get("max_kb") or 2048))}">
-  <label>Максимальная сторона, px (0 — без ресайза)</label>
-  <input name="covers_max_px" type="number" min="0" max="4096"
-         value="{html.escape(str(covers.get("max_px", 600) or 0))}">
-  <label>Записей в кэше</label>
-  <input name="covers_cache_items" type="number" min="4" max="512"
-         value="{html.escape(str(covers.get("cache_items") or 48))}">
-  </div>
-</details>
 
 
 <div class="card">
@@ -10620,6 +10698,28 @@ class WebUIHandler(BaseHTTPRequestHandler):
                         active="settings",
                     ))
                     return
+            # кодирование на лету: проверяем ДО любых изменений конфига
+            from . import transcode as _transcode
+            _on = lambda k: str(form.get(k) or "").lower() in ("1", "true", "yes", "on")
+            _tc_err = _transcode.check_settings(_on("tc_flac"), _on("tc_mp3"), form.get("ffmpeg_path") or "")
+            if not _tc_err:
+                import ipaddress as _ipa
+                for _k in ("tc_flac_devices", "tc_mp3_devices"):
+                    for _ip in _transcode.parse_devices(form.get(_k)):
+                        try:
+                            _ipa.ip_address(_ip)
+                        except ValueError:
+                            _tc_err = f"Некорректный IP-адрес устройства: «{_ip}»."
+                            break
+                    if _tc_err:
+                        break
+            if _tc_err:
+                self._send_html(_page(
+                    "Настройки", _settings_body(),
+                    flash=f"Ошибка — {_tc_err[0].lower() + _tc_err[1:]} Настройки НЕ сохранены.",
+                    active="settings",
+                ))
+                return
             for sec in ("server", "radio", "deezer", "drivemusic", "akniga",
                         "yandex", "kion", "promodj", "zaycev", "web", "files", "covers", "trace",
                         "current_playlists", "remote_control"):
@@ -10661,6 +10761,15 @@ class WebUIHandler(BaseHTTPRequestHandler):
             cfg["server"]["host"] = _s("host", "0.0.0.0") or "0.0.0.0"
             cfg["server"]["port"] = _i("dlna_port", 8200, 1, 65535)
             cfg["server"]["announce_ip"] = _s("announce_ip")
+            cfg["server"]["ffmpeg"] = _s("ffmpeg_path")
+            _old_tc = cfg["server"].get("transcode") if isinstance(cfg["server"].get("transcode"), dict) else {}
+            cfg["server"]["transcode"] = {
+                "flac": _b("tc_flac"),
+                "flac_devices": _transcode.parse_devices(form.get("tc_flac_devices")),
+                "mp3": _b("tc_mp3"),
+                "mp3_devices": _transcode.parse_devices(form.get("tc_mp3_devices")),
+                "mp3_kbps": _i("tc_mp3_kbps", 320, 96, 320),
+            }
 
             cfg["remote_control"]["eiscp"] = _b("rc_eiscp")
             cfg["remote_control"].pop("brand", None)
@@ -10744,7 +10853,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
 
             # --- akniga ---
             cfg["akniga"]["enabled"] = _b("ak_enabled")
-            cfg["akniga"]["ffmpeg"] = _s("ak_ffmpeg")
+            cfg["akniga"].pop("ffmpeg", None)         # путь к ffmpeg теперь общий: server.ffmpeg
             cfg["akniga"]["chapter_kbps"] = _i("ak_chapter_kbps", 128, 32, 320)
             cfg["akniga"]["section_books_per_chunk"] = _i("ak_books_per_chunk", 500, 10, 5000)
             cfg["akniga"]["cache_sec"] = _i("ak_cache_sec", 600, 30, 86400)
@@ -10924,6 +11033,8 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 ak_cli = _STATE.get("akniga")
                 if ak_cli is not None:
                     ak_cli.enabled = bool(cfg["akniga"]["enabled"])
+                    ak_cli._ffmpeg = _transcode.resolve_ffmpeg(_transcode.configured_ffmpeg(cfg))
+                _transcode.configure(cfg)
                 pdj_cli = _STATE.get("promodj")
                 if pdj_cli is not None:
                     pdj_cli.enabled = bool(cfg["promodj"]["enabled"])

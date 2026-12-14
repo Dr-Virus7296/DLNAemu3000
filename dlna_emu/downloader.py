@@ -638,7 +638,7 @@ class DownloadManager:
         chapters = job["fmt"] == "chapters"
         ff = getattr(cl, "_ffmpeg", "") or shutil.which("ffmpeg") or ""
         if chapters and not (ff and os.path.isfile(ff)):
-            raise DownloadError("для нарезки по главам нужен ffmpeg (путь задаётся в настройках akniga.org)")
+            raise DownloadError("для нарезки по главам нужен ffmpeg (путь задаётся в Настройки → Сервер)")
         author = (book.author or "").strip() or "Unknown Author"
         title = (book.title or job["title"] or f"Book {ident}").strip()
         job["label"] = f"{author} — {title}"
