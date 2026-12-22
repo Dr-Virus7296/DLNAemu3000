@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import logging
+import math
+import threading
+from email.utils import parsedate_to_datetime
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -135,6 +138,14 @@ class ZvPlaylist:
     tracks: List[ZvTrack] = field(default_factory=list)
 
 
+class _ApiSession(requests.Session):
+    """Keep account headers on the first-party API, including after redirects."""
+
+    def rebuild_auth(self, prepared_request, response):
+        if not prepared_request.url.startswith("https://zvuk.com/api/"):
+            raise requests.exceptions.InvalidURL("Unexpected Zvuk API redirect")
+
+
 class ZvukClient:
     def __init__(
         self,
@@ -149,7 +160,11 @@ class ZvukClient:
         self.cache_sec = cache_sec
         self.stream_mode = (stream_mode or "auto").lower().strip()
         self.buffer_timeout = float(buffer_timeout or 6.0)
-        self.session = requests.Session()
+        import sys
+        import ssl
+        self.session = _ApiSession()
+        log.info("Звук: Python %s, requests %s, %s", sys.version.split()[0],
+                 requests.__version__, ssl.OPENSSL_VERSION)
         self.session.headers.update({
             "User-Agent": UA,
             "Accept": "application/json, text/plain, */*",
@@ -162,7 +177,12 @@ class ZvukClient:
             # cookie тоже помогает некоторым эндпоинтам
             self.session.cookies.set("auth", self.token, domain=".zvuk.com")
             self.session.cookies.set("sauth", self.token, domain=".zvuk.com")
+        self._pause_lock = threading.Lock()
+        self._pause_until = 0.0
+        self._pause_status = 0
+        self._pause_count = 0
         self._account_ok: Optional[bool] = None
+        self.profile_message = ""
         self._user_name: Optional[str] = None
         self._is_anonymous: bool = True
         self._can_flac: bool = False
@@ -177,29 +197,83 @@ class ZvukClient:
     def enabled(self) -> bool:
         return bool(self.token)
 
+    @property
+    def pause_seconds(self):
+        return max(0, math.ceil(self._pause_until - time.monotonic()))
+
+    @property
+    def pause_message(self):
+        seconds = self.pause_seconds
+        if not seconds:
+            return ""
+        return (f"Звук ограничил запросы (HTTP {self._pause_status}). "
+                f"Повторите через {math.ceil(seconds / 60)} мин. "
+                "Действительность токена проверить не удалось.")
+
+    def _limited(self, response):
+        status = response.status_code
+        if status not in (418, 429) and not (status in (200, 403, 503)
+                and ("text/html" in response.headers.get("Content-Type", "").lower()
+                     or b"<html" in response.content[:200].lower())):
+            return False
+        retry = response.headers.get("Retry-After", "")
+        try:
+            delay = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError, OSError):
+            delay = 0
+        with self._pause_lock:
+            if not self.pause_seconds:
+                self._pause_count = min(5, self._pause_count + 1)
+                self._pause_status = status
+                seconds = min(3600, 300 * 2 ** (self._pause_count - 1))
+                self._pause_until = time.monotonic() + max(seconds, min(delay, 86400))
+                self._account_ok = None
+                log.warning("%s", self.pause_message)
+            elif delay > self.pause_seconds:
+                self._pause_until = time.monotonic() + min(delay, 86400)
+        return True
+
+    def _accepted(self):
+        with self._pause_lock:
+            if not self.pause_seconds:
+                self._pause_count = 0
+
+    @staticmethod
+    def _log_http(operation: str, response: requests.Response) -> None:
+        # Never log redirect destinations, request headers or provider payloads.
+        history = getattr(response, "history", ())
+        if not isinstance(history, (tuple, list)):
+            history = ()
+        if operation != "profile" and not history and response.status_code < 400:
+            return
+        codes = " → ".join(str(item.status_code) for item in (*history, response))
+        log.info("Звук %s HTTP %s", operation, codes)
+
     def _tiny_get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
-        if not self.enabled:
+        if not self.enabled or self.pause_seconds:
             return None
         try:
             r = self.session.get(f"{TINY}/{path.lstrip('/')}", params=params or {}, timeout=20)
+            self._log_http("profile" if path == "profile" else "Tiny", r)
+            if self._limited(r):
+                return None
             if r.status_code in (401, 403):
                 log.warning("Zvuk auth error %s on %s", r.status_code, path)
                 self._account_ok = False
-                return None
-            if r.status_code == 418 or (r.status_code >= 400 and b"<html" in r.content[:200].lower()):
-                log.warning("Zvuk anti-bot on %s (HTTP %s)", path, r.status_code)
+                self._liked_cache = self._playlists_cache = (0, [])
                 return None
             r.raise_for_status()
             data = r.json()
+            self._accepted()
             if isinstance(data, dict) and "result" in data:
                 return data["result"]
             return data
         except Exception as e:
-            log.warning("Zvuk tiny GET %s: %s", path, e)
+            log.warning("Zvuk Tiny GET: %s", type(e).__name__)
             return None
 
     def _gql(self, query: str, variables: Optional[dict] = None, op: str = "") -> Optional[dict]:
-        if not self.enabled:
+        if not self.enabled or self.pause_seconds:
             return None
         payload: dict = {"query": query}
         if op:
@@ -208,64 +282,79 @@ class ZvukClient:
             payload["variables"] = variables
         try:
             r = self.session.post(GQL, json=payload, timeout=25)
+            self._log_http("GraphQL", r)
+            if self._limited(r):
+                return None
             if r.status_code in (401, 403):
                 log.warning("Zvuk GQL auth error %s", r.status_code)
                 self._account_ok = False
-                return None
-            if r.status_code == 418 or (b"<html" in r.content[:200].lower()):
-                log.warning("Zvuk anti-bot on GraphQL")
+                self._liked_cache = self._playlists_cache = (0, [])
                 return None
             r.raise_for_status()
             data = r.json()
+            self._accepted()
             if data.get("errors"):
-                log.warning("Zvuk GQL errors: %s", data["errors"][:2])
+                log.warning("Zvuk GraphQL returned errors")
             return data.get("data") or {}
         except Exception as e:
-            log.warning("Zvuk GQL: %s", e)
+            log.warning("Zvuk GQL: %s", type(e).__name__)
             return None
 
     def login(self) -> bool:
         if not self.token:
             log.info("Zvuk token not set — folder disabled")
             return False
-        try:
-            res = self._tiny_get("profile")
-            if not res:
-                # fallback: проверить токен через GraphQL
-                data = self._gql("{ getCollection { tracks { id } } }", op="")
-                if data is not None:
-                    self._account_ok = True
-                    self._is_anonymous = False
-                    log.info("Zvuk: token OK (via GraphQL, profile blocked)")
-                    return True
-                log.warning("Zvuk: invalid token or blocked")
-                self._account_ok = False
-                return False
-            profile = res.get("profile") or res
-            self._user_name = (
-                profile.get("name")
-                or profile.get("login")
-                or profile.get("username")
-                or "?"
-            )
-            self._is_anonymous = bool(res.get("is_anonymous") or profile.get("is_anonymous"))
-            sub = res.get("subscription") or profile.get("subscription") or {}
-            features = res.get("features") or profile.get("features") or {}
-            self._can_flac = bool(features.get("can_flac") or sub.get("status") == "confirmed")
-            if self._is_anonymous:
-                log.info("Zvuk: anonymous token (mid quality only)")
-            else:
-                log.info(
-                    "Zvuk: logged in as %s (flac=%s)",
-                    self._user_name,
-                    self._can_flac,
-                )
-            self._account_ok = True
-            return True
-        except Exception as e:
-            log.warning("Zvuk login: %s", e)
-            self._account_ok = False
+        if self.pause_seconds:
             return False
+        self.profile_message = ""
+        self._account_ok = None
+        res = self._tiny_get("profile")
+        if self.pause_seconds or (res is None and self._account_ok is False):
+            return False
+        if not isinstance(res, dict):
+            res = {}
+        profile = res.get("profile", res)
+        if not isinstance(profile, dict):
+            profile = {}
+
+        def flag(key):
+            value = res.get(key)
+            if value is None:
+                value = profile.get(key)
+            return {"true": True, "1": True, "false": False, "0": False}.get(
+                str(value).strip().lower())
+
+        anonymous = flag("is_anonymous")
+        registered = flag("is_registered")
+        name = next((profile[k].strip() for k in ("name", "login", "username")
+                     if isinstance(profile.get(k), str) and profile[k].strip()), "")
+        contact = any(isinstance(profile.get(k), str) and profile[k].strip()
+                      for k in ("email", "phone"))
+        if anonymous is True or registered is False or flag("is_active") is False:
+            self._is_anonymous = True
+            self._can_flac = False
+            self._user_name = None
+            self._liked_cache = self._playlists_cache = (0, [])
+            self._account_ok = None
+            self.profile_message = ("Звук: аккаунт неактивен" if flag("is_active") is False
+                                    else "Звук: гостевой профиль")
+        elif (not profile or res.get("errors") or res.get("error")
+              or not (name or contact or (profile.get("id") and
+                      (registered is True or anonymous is False)))):
+            self._account_ok = None
+            self.profile_message = "Звук: в ответе нет подтверждения входа"
+        else:
+            self._user_name = name or None
+            self._is_anonymous = False
+            sub = res.get("subscription") or profile.get("subscription")
+            features = res.get("features") or profile.get("features")
+            self._can_flac = ((isinstance(features, dict) and features.get("can_flac") is True)
+                              or (isinstance(sub, dict) and sub.get("status") == "confirmed"))
+            self._account_ok = True
+            log.info("Звук: профиль подтверждён")
+            return True
+        log.warning("%s", self.profile_message)
+        return False
 
     def _track_from(self, t: dict) -> Optional[ZvTrack]:
         if not isinstance(t, dict):
@@ -791,8 +880,8 @@ class ZvukClient:
         if not self.enabled:
             return []
         ts, cached = self._liked_cache
-        if time.time() - ts < self.cache_sec and cached:
-            return list(cached)
+        if cached and (time.time() - ts < self.cache_sec or self.pause_seconds):
+            return list(cached[:limit])
 
         # Актуальная схема: collection.tracks — сразу список Track (не page/items)
         gql = """
@@ -808,6 +897,8 @@ class ZvukClient:
         }
         """
         data = self._gql(gql)
+        if self.pause_seconds:
+            return list(cached[:limit])
         tracks: List[ZvTrack] = []
         if data:
             coll = data.get("collection") or {}
@@ -828,7 +919,7 @@ class ZvukClient:
         if not self.enabled:
             return []
         ts, cached = self._playlists_cache
-        if time.time() - ts < self.cache_sec and cached:
+        if cached and (time.time() - ts < self.cache_sec or self.pause_seconds):
             return list(cached)
 
         gql = """
@@ -841,6 +932,8 @@ class ZvukClient:
         }
         """
         data = self._gql(gql)
+        if self.pause_seconds:
+            return list(cached)
         out: List[ZvPlaylist] = []
         if data:
             coll = data.get("collection") or {}
@@ -1246,7 +1339,13 @@ class ZvukClient:
             return None
         url, mime = result
         try:
-            r = self.session.get(url, stream=True, timeout=30)
+            if self.pause_seconds:
+                return None
+            r = requests.get(url, stream=True, timeout=30)
+            if r.status_code in (418, 429) or "text/html" in r.headers.get("Content-Type", "").lower():
+                self._limited(r)
+                r.close()
+                return None
             if r.status_code >= 400:
                 log.warning("Zvuk stream HTTP %s for %s", r.status_code, track_id)
                 r.close()
@@ -1257,5 +1356,5 @@ class ZvukClient:
             clen = r.headers.get("Content-Length")
             return r, ctype, clen
         except Exception as e:
-            log.warning("Zvuk open_stream %s: %s", track_id, e)
+            log.warning("Zvuk open_stream: %s", type(e).__name__)
             return None

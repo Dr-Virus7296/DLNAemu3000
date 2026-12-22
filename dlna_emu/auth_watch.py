@@ -77,11 +77,14 @@ def check_now(sites=None) -> None:
                     changed = True
             continue
         ok = _probe(site, cl)
+        inconclusive = site == "zvuk" and not ok and getattr(cl, "_account_ok", None) is None
         with _lock:
             st = _status.setdefault(site, {"state": "unknown", "fails": 0, "checked": 0, "error": ""})
             prev = st["state"]
             st["checked"] = time.time()
-            if ok:
+            if inconclusive:
+                st.update(state="unknown", fails=0, error="")
+            elif ok:
                 st.update(state="ok", fails=0, error="")
             else:
                 st["fails"] += 1
@@ -90,7 +93,7 @@ def check_now(sites=None) -> None:
                     st.update(state="fail", error=f"{key} не принят — просрочен или отозван. Обновите: {where}.")
             if st["state"] != prev and "fail" in (st["state"], prev):
                 changed = True
-        if not ok:
+        if not ok and not inconclusive:
             log.warning("вход %s не удался (подряд: %s)", site, _status[site]["fails"])
     if changed:
         with _lock:
