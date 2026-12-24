@@ -242,6 +242,21 @@ def _nt(s: str) -> str:
     return re.sub(r"[\W_]+", "", (s or "").casefold().replace("ё", "е"))
 
 
+def _menu_names(title, file_track=False):
+    from .translit import translit_always
+    text = (title or "").strip()
+    values = [text]
+    if file_track:
+        from .files_lib import AUDIO_EXT
+        import os
+        stem, ext = os.path.splitext(text)
+        if ext.lower() in AUDIO_EXT:
+            stem = re.sub(r"^\s*\d{1,3}[.)_-]?\s+", "", stem)
+            values.append(stem)
+            values.append(re.split(r"\s+[-–—]\s+", stem, maxsplit=1)[-1])
+    return {_nt(v) for t in values for v in (t, translit_always(t)) if _nt(v)}
+
+
 def _title_ok(a: str, b: str) -> bool:
     """Название на экране ресивера совпадает с названием в каталоге (ресивер режет длинные строки и добавляет «…»)."""
     na, nb = _nt(a), _nt(b)
@@ -538,6 +553,10 @@ class PioneerClient:
             while True:
                 ns = self.state.net[fam]
                 if ns.hdr_seq > since_seq and time.time() - ns.ts >= quiet:
+                    if time.time() < deadline and ns.screen_type == 1 and time.time() - ns.ts < 1.3 and (
+                            not ns.lines or not any(x["text"].strip() for x in ns.lines.values())):
+                        self._cv.wait(0.08)
+                        continue
                     return True
                 if time.time() >= deadline or not self.connected:
                     return ns.hdr_seq > since_seq
@@ -1394,7 +1413,7 @@ class PioneerManager:
 
     # ---- запуск трека из каталогов эмулятора: меню Media Server на самом ресивере ----
     def _net_find(self, c: PioneerClient, title: str, hint: Optional[int], server: bool = False,
-                  want_dir: Optional[bool] = None) -> Tuple[Optional[int], str, int, List[str]]:
+                  want_dir: Optional[bool] = None, aliases=()) -> Tuple[Optional[int], str, int, List[str]]:
         """Найти пункт текущего списка по названию. Возвращает (общий номер пункта, текст, всего, увиденные названия).
 
         hint — номер пункта в папке каталога (с 0): страницу с ним смотрим первой."""
@@ -1409,18 +1428,54 @@ class PioneerManager:
             if hs in starts:
                 starts.remove(hs)
                 starts.insert(0, hs)
-        seen: List[str] = []
+        seen = []
+        wanted = _menu_names(title, want_dir is False)
+        for t in aliases:
+            wanted.update(_menu_names(t))
+        candidates = []
         for st in starts:
             if ns.first != st or ns.screen_type != 1:
                 if not self._net_go(c, fam, f"{st:05d}GG{fam}", 4.0):
                     break
-            for n, l in sorted(ns.lines.items()):
-                txt = l["text"]
-                seen.append(txt)
-                if want_dir is not None and (l["type"] == 1) != want_dir:
+            if ns.screen_type != 1:
+                break
+            if not any(row["text"].strip() for row in ns.lines.values()):
+                self._net_go(c, fam, "?GAH", 2.0)
+            for n, line in sorted(list(ns.lines.items())):
+                txt = line["text"].strip()
+                idx = ns.first + n - 1
+                if not txt or idx < 1 or idx > ns.total or n < 1 or idx > ns.last:
                     continue
-                if match(txt, title):
-                    return ns.first + n - 1, txt, total, seen
+                seen.append(txt)
+                if want_dir is True and line["type"] != 1:
+                    continue
+                if want_dir is False and line["type"] not in (2, 5):
+                    continue
+                names = _menu_names(txt)
+                if not names:
+                    continue
+                if _nt(txt) == _nt(title):
+                    rank = 4
+                elif names & wanted:
+                    rank = 3
+                elif (server and match(txt, title)) or any(
+                        len(v) >= 6 and w.startswith(v) for v in names for w in wanted):
+                    rank = 2
+                elif want_dir is False and not aliases and match(txt, title):
+                    rank = 1
+                else:
+                    continue
+                candidates.append((rank, hint == idx-1, idx, txt))
+            if candidates and max(candidates)[:2] >= (3, True):
+                break
+            if server and any(v[0] == 4 for v in candidates):
+                break
+        if candidates:
+            candidates.sort(reverse=True)
+            best = candidates[0]
+            if len(candidates) == 1 or candidates[1][:2] != best[:2]:
+                return best[2], best[3], total, seen
+        log.info("pioneer nav: экран %r, найдено %d совпадений, строки %r", ns.name, len(candidates), seen[:8])
         return None, "", total, seen
 
     def _net_open_idx(self, c: PioneerClient, idx: int) -> bool:
@@ -1571,13 +1626,8 @@ class PioneerManager:
                 return {"ok": False, "aborted": True, "error": "прервано"}
             idx, txt, total, seen = self._net_find(c, node.get("title") or "", node.get("index"), want_dir=True)
             if idx is None:
-                h = node.get("index")
-                if h is not None and 0 <= h < total:
-                    idx = h + 1                                 # название не совпало — берём пункт с тем же номером
-                    log.info("pioneer nav: «%s» не найдено по названию — беру пункт %s", node.get("title"), idx)
-                else:
-                    return {"ok": False, "error": f"папка «{node.get('title')}» не найдена на ресивере "
-                                                 f"(видны: {', '.join(seen[:12]) or 'пусто'})"}
+                return {"ok": False, "error": f"папка «{node.get('title')}» не определена на ресивере "
+                                              f"(экран {ns.name}, видны: {', '.join(seen[:8]) or 'пусто'})"}
             if not self._net_open_idx(c, idx):
                 return {"ok": False, "error": f"не удалось открыть папку «{node.get('title')}»"}
             self._p_set_pos(c, trail[:ti + 1])
@@ -1585,15 +1635,12 @@ class PioneerManager:
             return {"ok": True, "synced": True}
         # 3) трек
         ttl = track.get("title") or ""
-        idx, txt, total, seen = self._net_find(c, ttl, track.get("index"), want_dir=False)
+        idx, txt, total, seen = self._net_find(c, ttl, track.get("index"), want_dir=False,
+                                               aliases=track.get("aliases") or ())
         if idx is None:
-            h = track.get("index")
-            if h is not None and 0 <= h < total:
-                idx = h + 1
-                log.info("pioneer nav: трек «%s» не найден по названию — беру пункт %s", ttl, idx)
-            else:
-                return {"ok": False, "error": f"трек «{ttl}» не найден в папке (видны: {', '.join(seen[:12]) or 'пусто'})"}
-        self._net_open_idx(c, idx)
+            return {"ok": False, "error": f"трек «{ttl}» не определён (видны: {', '.join(seen[:8]) or 'пусто'})"}
+        if not self._net_open_idx(c, idx):
+            return {"ok": False, "error": f"ресивер не открыл трек «{ttl}»"}
         end = time.time() + 15.0
         while time.time() < end:
             if ns.screen_type >= 2:

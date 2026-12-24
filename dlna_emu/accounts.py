@@ -293,6 +293,9 @@ class AccountPool:
                         ok = bool(cli.login())
                     except Exception as e:  # noqa: BLE001
                         log.debug("%s keepalive: %s", self.service, e)
+                    if self.service == "zvuk" and getattr(cli, "pause_seconds", 0):
+                        self._ka_due[tok] = time.time() + cli.pause_seconds
+                        continue
                     if ok:
                         self._ka_fail[tok] = 0
                         self._ka_schedule(tok)

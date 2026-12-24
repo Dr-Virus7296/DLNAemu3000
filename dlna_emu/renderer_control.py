@@ -52,7 +52,7 @@ def _fetch(url: str, timeout: float = 4.0) -> Optional[bytes]:
 
 def _soap(control_url: str, service: str, action: str, body_inner: str = "") -> Tuple[bool, str]:
     """SOAP action. service: AVTransport / RenderingControl"""
-    ns = f"urn:schemas-upnp-org:service:{service}:1"
+    ns = service if service.startswith("urn:") else f"urn:schemas-upnp-org:service:{service}:1"
     envelope = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -92,6 +92,7 @@ def _parse_device_desc(xml: bytes, base: str) -> Optional[dict]:
         name = (el.text or "").strip()
         break
     avt_url = ""
+    queue_url = queue_ns = ""
     rc_url = ""
     for svc in root.iter("service"):
         st = (svc.findtext("serviceType") or "")
@@ -112,13 +113,16 @@ def _parse_device_desc(xml: bytes, base: str) -> Optional[dict]:
                 full = urljoin(base if base.endswith("/") else base + "/", ctrl.lstrip("/"))
             from urllib.parse import urljoin
             full = urljoin(base if base.endswith("/") else base + "/", ctrl.lstrip("/"))
+        if re.fullmatch(r"urn:[a-zA-Z0-9._-]+:service:PlayQueue:[0-9]+",st):
+            queue_url, queue_ns=full,st
         if "AVTransport" in st:
             avt_url = full
         elif "RenderingControl" in st:
             rc_url = full
     if not avt_url:
         return None
-    return {"name": name or "MediaRenderer", "avt_url": avt_url, "rc_url": rc_url}
+    return {"queue_url":queue_url,"queue_ns":queue_ns,"model": root.findtext(".//modelName") or "", "manufacturer": root.findtext(".//manufacturer") or "",
+            "name": name or "MediaRenderer", "avt_url": avt_url, "rc_url": rc_url}
 
 
 def _discover_once(timeout: float = 3.0) -> None:

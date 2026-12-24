@@ -547,6 +547,11 @@ class _TtlSet:
         return True
 
 
+# Подписи всех встреченных треков: по ним ищется копия на накопителе, откуда бы трек ни запустили
+# (поиск, веб-панель, приложение), даже если список ресивера его не содержит.
+_SEEN_TRACKS: dict = {}
+
+
 @dataclass
 class DmTrack:
     id: str
@@ -556,6 +561,13 @@ class DmTrack:
     page_url: str = ""
     stream_url: str = ""
     album: str = ""
+
+    def __post_init__(self):
+        if self.id and self.artist and self.title:
+            _SEEN_TRACKS.pop(str(self.id), None)
+            _SEEN_TRACKS[str(self.id)] = self
+            while len(_SEEN_TRACKS) > 5000:
+                _SEEN_TRACKS.pop(next(iter(_SEEN_TRACKS)), None)
 
 
 def _parse_duration(s: str) -> int:
@@ -587,6 +599,9 @@ def _title_artist_split(title: str) -> Tuple[str, str]:
 
 
 class DriveMusicClient:
+    def get_cached_track(self, track_id: str):
+        return _SEEN_TRACKS.get(str(track_id))
+
     def __init__(
         self,
         cache_sec: int = 300,

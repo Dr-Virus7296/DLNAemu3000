@@ -115,7 +115,7 @@ PLAYER_BODY = r"""
 .npg-tabs button.on{color:var(--text);background:var(--card2);border-color:var(--line2)}
 .npg-panel{display:none;flex:1;min-height:0;flex-direction:column}
 .npg-panel.on{display:flex}
-.lyr{flex:1 1 0;min-height:0;overflow-y:auto;position:relative;padding:30vh 28px;scrollbar-width:thin}
+.lyr{flex:1 1 0;min-height:0;overflow-y:auto;position:relative;padding:12vh 28px;scrollbar-width:thin}
 .lyr .msg{color:var(--muted);text-align:center;font-size:14px;padding:6px 0}
 .ln{font-size:24px;font-weight:700;line-height:1.3;margin:16px 0;color:color-mix(in srgb,var(--text) 30%,transparent);
   transition:color .3s,transform .3s;transform-origin:left center}
@@ -229,6 +229,7 @@ PLAYER_BODY = r"""
 .npg-right.full .ln.gap{font-size:22px}
 .npg-right.full .lyr.plain{padding:6vh 8vw}
 .npg-right.full .npg-tabs button[data-tab]{display:none}
+.npg-tabs button[data-tab][hidden]{display:none!important}
 .npg-right:fullscreen{background:var(--card)}
 .npg-right.full .npg-full{width:46px;height:46px}
 .npg-right.full .npg-full svg{width:22px;height:22px}
@@ -353,6 +354,7 @@ PLAYER_BODY = r"""
       <div class="lyr" id="lyr"><div class="msg">Ожидаю трек…</div></div>
       <div class="lyr-foot">
         <span id="lyr-src"></span>
+        <button type="button" id="lyr-re" title="Найти текст заново" style="border:1px solid var(--line2);background:transparent;color:var(--text);border-radius:14px;padding:4px 12px;cursor:pointer">&#8635; Найти заново</button>
         <span class="lyr-off" id="lyr-offbox" style="visibility:hidden" title="Сдвиг текста относительно музыки">
           <button type="button" id="lyr-m">&#8249;</button><span id="lyr-off">0,0 с</span><button type="button" id="lyr-p">&#8250;</button>
         </span>
@@ -415,11 +417,13 @@ function showCover(url){
 }
 
 /* ---------------- команды ---------------- */
+var isWiiM=/^wiim(?:-|$)/.test(window.PAGE_RX||'');
 function cmd(c,arg,quiet){
+  if(isWiiM&&c==='pause'&&!S.playing)c='play';
   return fetch('/rx/cmd',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:'cmd='+encodeURIComponent(c)+(arg!==undefined?'&arg='+encodeURIComponent(arg):'')+'&ajax=1'})
     .then(function(r){return r.json().catch(function(){return {};});})
-    .then(function(j){if(c!=='seek'&&!quiet)poll();return j;}).catch(function(){});
+    .then(function(j){if(isWiiM&&j.error)toast(j.error,{err:true});if(c!=='seek'&&!quiet)poll();return j;}).catch(function(){});
 }
 
 /* ---------------- перемотка ---------------- */
@@ -545,7 +549,7 @@ $('cat-frame').addEventListener('load',function(){catBusy(false);if(toastBusy)to
 function enterCat(){
   var f=$('cat-frame');
   S.qmode='browse';
-  if(!f.getAttribute('src')){catBusy(true,'Загружаю каталоги…');toast('Загружаю каталоги…',{spin:true});f.src='/browse?embed=1'+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+(CAT_INIT?'&'+CAT_INIT:'');}
+  if(!f.getAttribute('src')){catBusy(true,'Загружаю каталоги…');toast('Загружаю каталоги…',{spin:true});f.src='/browse?embed=1'+(isWiiM?'&local=1':'')+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+(CAT_INIT?'&'+CAT_INIT:'');}
   f.hidden=false;$('qlist').hidden=true;
   $('qhead').textContent='Выберите источник, папку или трек';
   updEdit();
@@ -556,7 +560,7 @@ function catOpen(id){   /* открыть папку каталога (id '0' �
   catBusy(true,'Открываю папку…');
   f.hidden=false;$('qlist').hidden=true;
   $('qhead').textContent='Выберите источник, папку или трек';
-  f.src='/browse?embed=1'+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+'&id='+enc(id||'0');
+  f.src='/browse?embed=1'+(isWiiM?'&local=1':'')+(window.PAGE_RX?'&rx='+enc(window.PAGE_RX):'')+'&id='+enc(id||'0');
   updEdit();
 }
 /* путь к папке, из которой играет трек: [{id,title}] от «Корня» до самой папки (кэш на 5 с) */
@@ -576,17 +580,21 @@ function mItem(label,sub,cls,fn){
   if(sub){var sm=document.createElement('small');sm.textContent=sub;b.appendChild(sm);}
   b.onclick=function(){menuClose();fn();};return b;
 }
+function folderId(){
+  try{return new URL($('cat-frame').contentWindow.location.href).searchParams.get('id')||'0';}catch(e){return '0';}
+}
 function menuBuild(p,loading){
   var m=$('qmenu');m.innerHTML='';
+  var br=(S.qmode==='browse');
   var ch=pathChain(p);
   m.appendChild(mItem('🏠 Корень каталогов','все источники','',function(){catOpen('0');}));
   ch.forEach(function(n,i){
     var last=(i===ch.length-1);
-    var b=mItem('📁 '+n.title,last?'играет отсюда':'',last?'last':'',function(){catOpen(n.id);});
+    var b=mItem('📁 '+n.title,last?(br?'вы здесь':'играет отсюда'):'',last?'last':'',function(){catOpen(n.id);});
     b.style.paddingLeft=(12+Math.min(i+1,6)*(window.innerWidth<=700?8:12))+'px';m.appendChild(b);
   });
-  if(loading){var d=document.createElement('div');d.className='qm-note';d.textContent='Ищу папку играющего трека…';m.appendChild(d);}
-  else if(!ch.length){var d2=document.createElement('div');d2.className='qm-note';d2.textContent='Папка играющего трека неизвестна';m.appendChild(d2);}
+  if(loading){var d=document.createElement('div');d.className='qm-note';d.textContent=br?'Строю путь…':'Ищу папку играющего трека…';m.appendChild(d);}
+  else if(!ch.length&&!br){var d2=document.createElement('div');d2.className='qm-note';d2.textContent='Папка играющего трека неизвестна';m.appendChild(d2);}
   if(!isRadio()){
     var sp=document.createElement('div');sp.className='qm-sep';m.appendChild(sp);
     var cur=(S.qmode==='queue');
@@ -597,8 +605,10 @@ $('qbrowse').onclick=function(e){
   e.stopPropagation();
   var m=$('qmenu');
   if(!m.hidden){menuClose();return;}
-  menuBuild(QP.d,!QP.d);m.hidden=false;$('qbrowse').setAttribute('aria-expanded','true');$('p-queue').classList.add('menu-open');
-  getPath(true).then(function(p){if(!m.hidden)menuBuild(p,false);});
+  var br=(S.qmode==='browse');
+  menuBuild(br?null:QP.d,br||!QP.d);m.hidden=false;$('qbrowse').setAttribute('aria-expanded','true');$('p-queue').classList.add('menu-open');
+  (br?fetch('/api/crumbs?id='+enc(folderId()),{cache:'no-store'}).then(function(r){return r.json();}).catch(function(){return null;})
+     :getPath(true)).then(function(p){if(!m.hidden)menuBuild(p,false);});
 };
 document.addEventListener('click',function(e){var m=$('qmenu');if(m&&!m.hidden&&!m.contains(e.target))menuClose();});
 document.addEventListener('keydown',function(e){if(e.key==='Escape')menuClose();});
@@ -678,7 +688,7 @@ function openTab(name){
   TABS.forEach(function(t){$('p-'+t).classList.toggle('on',t===name);});
   var rp=document.querySelector('.npg-right');if(rp)rp.classList.toggle('auto-h',name==='queue');
   $('npg-full').hidden=(name!=='lyrics');if(name!=='lyrics'&&rp&&rp.classList.contains('full'))lyrFull(false);
-  if(name==='queue'){if(isRadio())enterCat();else loadQueue();}
+  if(name==='queue'){if(isRadio()||isWiiM)enterCat();else loadQueue();}
   if(name==='rhist')loadRHist();
   if(name==='rstn')loadRStn();
   if(name==='lyrics'&&S.idx>=0)scrollToLine(S.idx,true);
@@ -690,19 +700,22 @@ Array.prototype.forEach.call(tabs,function(b){
 function isRadio(){return !!(S.cl&&S.cl.service==='radio');}
 /* играет локальный файл (USB / локальная папка / файлы), а не стриминг; трек стриминга, подменённый файлом с USB, сюда не входит */
 function isLocalSrc(){var c=S.cl;return !!(c&&c.source!=='usb'&&({usb:1,local:1,file:1,files:1})[c.service]===1);}
+function isBook(){var c=S.cl;return !!(c&&c.service==='akniga');}
 function applyMode(){
-  var r=isRadio();
-  if(r===S.radioMode)return;
-  S.radioMode=r;
+  var r=isRadio(),bk=isBook();
+  if(r===S.radioMode&&bk===S.bookMode)return;
+  var wasBook=S.bookMode;
+  S.radioMode=r;S.bookMode=bk;
   Array.prototype.forEach.call(tabs,function(b){
     var t=b.getAttribute('data-tab');
-    if(t==='lyrics')b.hidden=r;
+    if(t==='lyrics')b.hidden=r||bk;
     if(t==='rhist'||t==='rstn')b.hidden=!r;
   });
   var cur=document.querySelector('.npg-tabs button.on');
   var ct=cur?cur.getAttribute('data-tab'):'';
   if(r){if(ct==='lyrics')openTab('rhist');}
-  else{if(ct==='rhist')openTab('lyrics');else if(ct==='rstn')openTab('queue');}
+  else if(bk){if(ct!=='queue'&&ct!=='about')openTab('queue');}
+  else{if(ct==='rhist'||wasBook)openTab('lyrics');else if(ct==='rstn')openTab('queue');}
 }
 
 /* ---------------- текст / караоке ---------------- */
@@ -739,14 +752,16 @@ function renderLyrics(res){
     $('lyr-offbox').style.visibility='hidden';
   }else{lyrMsg('Текст не найден');}
 }
-function loadLyrics(np,key){
+function loadLyrics(np,key,re){
+  S.lyrNp=np;
   lyrMsg('Ищу текст…');setTxt('lyr-src','');
   if(!np.title){lyrMsg('Нет названия трека');return;}
   if(np.stream){lyrMsg('Для радио/потока текст недоступен');return;}
-  fetch('/api/lyrics?artist='+enc(np.artist)+'&title='+enc(np.title)+'&album='+enc(np.album)+'&duration='+(np.dur||0),{cache:'no-store'})
+  fetch('/api/lyrics?artist='+enc(np.artist)+'&title='+enc(np.title)+'&album='+enc(np.album)+'&duration='+(np.dur||0)+(re?'&refresh=1':''),{cache:'no-store'})
     .then(function(r){return r.json();}).then(function(res){if(key!==S.key)return;renderLyrics(res);tick(true);})
     .catch(function(){if(key!==S.key)return;lyrMsg('Не удалось получить текст');});
 }
+$('lyr-re').addEventListener('click',function(){if(S.lyrNp&&S.key&&!isRadio())loadLyrics(S.lyrNp,S.key,true);});
 function activeIdx(t){
   var a=S.lines,lo=0,hi=a.length-1,r=-1;
   while(lo<=hi){var mid=(lo+hi)>>1;if(a[mid].t<=t){r=mid;lo=mid+1;}else hi=mid-1;}
@@ -1000,6 +1015,17 @@ function poll(){
   if(S.polling||Date.now()<(S.volUntil||0))return;   /* пока крутят громкость — не занимаем ресивер опросом */S.polling=true;var ts=performance.now();
   fetch('/api/nowplaying',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
     S.polling=false;var tr=performance.now();
+    if(isWiiM&&j&&j.found){location.reload();return;}
+    if(isWiiM&&(!j||!j.online)){
+      S.playing=false;S.hasTime=false;S.host='';S.np=null;S.key='';showCover('');
+      VOL.v=null;showVol();S.cl=null;S.lines=[];S.synced=false;
+      $('npg-mute').classList.remove('on');$('npg-waves').style.display='';$('npg-x').style.display='none';
+      $('npg-fill').style.width='0';$('npg-thumb').style.left='0';setTxt('lyr-src','');
+      setTxt('npg-title','WiiM не в сети');setTxt('npg-artist','');setTxt('npg-album','');
+      setTxt('npg-dev','Проверьте подключение или задайте IP через ⚙');
+      $('npg-pause').innerHTML=ICON_PLAY;$('npg-badge').style.visibility='hidden';
+      $('npg-dur').textContent='--:--';bar.classList.add('off');lyrMsg('Нет воспроизведения');return;
+    }
     if(!j||!j.online){setTxt('npg-title',j&&j.disabled?'Удалённое управление выключено':'Ресивер не в сети');
       setTxt('npg-artist','');setTxt('npg-album','');$('npg-badge').style.visibility='hidden';S.playing=false;return;}
     if(j.busy)return;
@@ -1015,7 +1041,7 @@ function applyNp(j,rtt,tr){
   if(typeof j.volume==='number')setVol(j.volume);else showVol();
   var hasT=(j.pos!==null&&j.pos!==undefined&&j.dur>0&&!j.stream);
   S.hasTime=hasT;S.dur=hasT?j.dur:0;S.playing=(j.playing===true);
-  if(hasT&&Date.now()>=S.seekHold){S.pos0=j.pos+(j.pos_age||0)+rtt/2000;S.t0=tr;}
+  if(hasT&&Date.now()>=S.seekHold){syncClock(j,(j.pos_age||0)+rtt/2000,tr);}
   bar.classList.toggle('off',!hasT);
   setTxt('npg-title',j.title||'\u2014');setTxt('npg-artist',j.artist);setTxt('npg-album',j.album?(j.year?j.year+', '+j.album:j.album):'');
   var b=$('npg-badge');if(j.quality){b.textContent=j.quality;b.style.visibility='visible';}else b.style.visibility='hidden';
@@ -1035,7 +1061,7 @@ function applyNp(j,rtt,tr){
   /* смена трека → заново: текст, очередь, обложка */
   var key=[j.title,j.artist,j.album,Math.round(j.dur||0)].join('|');
   var changed=(key!==S.key);
-  if(changed){S.key=key;S.keyV=hash(key+Date.now());loadOff();if(!isRadio())loadLyrics(j,key);
+  if(changed){S.key=key;S.keyV=hash(key+Date.now());loadOff();if(!isRadio()&&!isBook())loadLyrics(j,key);
     if($('p-queue').classList.contains('on'))loadQueue();
     if($('p-rhist').classList.contains('on'))setTimeout(loadRHist,1500);}
   var base=j.cover||'',fromSrv=(j.cover_src==='server');
@@ -1191,15 +1217,18 @@ function fsRun(){
       if(t.artist||t.album){var sm=document.createElement('small');sm.textContent=[t.artist,t.album].filter(Boolean).join(' \u00b7 ');n.appendChild(sm);}
       var b=document.createElement('button');b.type='button';b.className='small acc';b.textContent='\u25b6';b.title='Играть на ресивере';
       if(site==='__local'&&t.folder){var sm2=n.querySelector('small');if(!sm2){sm2=document.createElement('small');n.appendChild(sm2);}sm2.textContent=[t.artist,t.folder].filter(Boolean).join(' \u00b7 ');}
-      b.onclick=function(){fsPlay(t,b);};
+      b.onclick=function(){fsPlay(t,b,j.tracks);};
+      if(site!=='__local'&&t.art){var art=document.createElement('span');art.className='s-art';art.textContent='\u266a';
+        var im=document.createElement('img');im.loading='lazy';im.alt='';im.referrerPolicy='no-referrer';var fb='/api/art?kind=track&name='+enc(t.title||'')+'&artist='+enc(t.artist||'');
+        im.onerror=function(){if(fb&&this.getAttribute('src')!==fb){this.src=fb;fb='';}else this.remove();};im.src=t.art;art.appendChild(im);row.appendChild(art);}
       row.appendChild(n);row.appendChild(b);l.appendChild(row);
     });
   }).catch(function(){if(my===FS.seq){$('fs-st').textContent='';fsMsg('Нет связи с сервером');}});
 }
-function fsPlay(t,btn){
+function fsPlay(t,btn,tracks){
   if(btn.disabled)return;btn.disabled=true;var old=btn.textContent;btn.textContent='\u2026';
   if(FS.site==='__local'){   /* локальный файл: запускаем тем же способом, что ▶ в каталоге */
-    fetch('/api/files/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cid='+enc(t.id)})
+    fetch('/api/files/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cid='+enc(t.id)+(tracks&&tracks.includes(t)?'&search_tracks='+enc(JSON.stringify(tracks.slice(tracks.indexOf(t),tracks.indexOf(t)+300))):'')})
       .then(function(r){return r.json();}).then(function(j){btn.disabled=false;
         if(j&&j.ok){btn.textContent='\u2713';setTimeout(function(){btn.textContent=old;},2500);toast('\u25b6 Запущено: '+(t.title||''),{ms:3500});setTimeout(pollSrv,1500);setTimeout(poll,3000);}
         else{btn.textContent=old;fsMsg('\u26a0 '+((j&&j.error)||'не удалось запустить'));}
@@ -1208,6 +1237,7 @@ function fsPlay(t,btn){
   }
   var f={site:FS.site,type:'track',track_id:t.id,title:(t.artist?t.artist+' \u2014 ':'')+t.title,artist:t.artist,
     duration:t.duration||0,query:$('fs-q').value.trim(),page_url:t.page_url||'',album:t.album||'',name:t.title,album_id:t.album_id||''};
+  if(tracks&&tracks.includes(t))f.search_tracks=JSON.stringify(tracks.slice(tracks.indexOf(t),tracks.indexOf(t)+300));
   var body=Object.keys(f).map(function(k){return enc(k)+'='+enc(f[k]);}).join('&');
   fetch('/search/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
     .then(function(r){return r.json();}).then(function(j){
@@ -1246,6 +1276,16 @@ function pollSrv(){
 }
 
 /* ---------------- 10 раз в секунду: прогресс и подсветка строки ---------------- */
+/* Ресивер отдаёт позицию целыми секундами: настоящее время где-то в [pos, pos+1). Пока наши часы внутри этого
+   окна — не трогаем их (иначе текст отстаёт и дёргается), вышли за край — подтягиваем к краю. */
+function syncClock(j,lag,tr){
+  var lo=j.pos+lag,p=lo;
+  if(Number.isInteger(j.pos)&&S.playing){
+    var est=S.pos0+(tr-S.t0)/1000;
+    p=Math.max(lo,Math.min(lo+1,est));
+  }
+  S.pos0=p;S.t0=tr;
+}
 function tick(force){
   var pos=curPos();
   if(S.hasTime&&S.dur>0){

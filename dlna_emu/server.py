@@ -70,6 +70,31 @@ _ACTIVE_TTL = 300  # сек без активного потока
 # Поток запроса: HEAD не считаем прослушиванием; stats.conn_end — только если
 # этот запрос действительно начал сессию (404/пробы не должны закрывать чужую).
 _REQ = __import__("threading").local()
+_pending_streams = {}
+_pending_lock = threading.Lock()
+
+
+def checked_push(manager, url, title, timeout=5):
+    """Match the selected renderer and resource, ignoring metadata probes."""
+    host = getattr(getattr(manager, "active", None), "host", "")
+    if not host:
+        return manager.play_url(url, title=title)
+    key = (host, unquote(urlparse(url).path))
+    event = threading.Event()
+    with _pending_lock:
+        _pending_streams[key] = event
+    try:
+        result = manager.play_url(url, title=title)
+        if result.get("ok") and not event.wait(timeout):
+            log.warning("UPnP: %s не запросил аудио %s", host, key[1])
+            return {"ok": False, "error": "Onkyo принял команду, но не запросил аудио. Проверьте вход Music Server."}
+        return result
+    except Exception as exc:
+        log.warning("UPnP: %s", exc)
+        return {"ok": False, "error": str(exc)}
+    finally:
+        with _pending_lock:
+            _pending_streams.pop(key, None)
 _KEEPALIVE_INTERVAL = 30
 _KEEPALIVE_STARTED = False
 
@@ -155,12 +180,19 @@ def update_active_client(ip: str, service: str, title: str, track_id: str = "",
             "track_id": track_id,
             "path": path or "",
             "cover": cov or prev.get("cover") or "",
+            "wave": bool(getattr(_REQ,"is_wave",False)),
             "streaming": bool(streaming),
             "ts": time.time(),
             # когда ресивер взял ЭТОТ трек (не обновляется, пока track_id тот же)
             "since": prev.get("since", time.time()) if (prev.get("track_id") == track_id
                                                        and prev.get("service") == service) else time.time(),
         }
+        entry=ACTIVE_CLIENTS[ip]
+        if (track_id and service==prev.get("service") and track_id==prev.get("track_id")
+                and entry["path"]==prev.get("path") and service!="radio"):
+            for field in ("audio_format","bitrate_kbps","bitrate_estimated"):
+                if field in prev:entry[field]=prev[field]
+        _REQ.rate_entry=entry
         if extra:                                           # напр. source=usb: трек подменён файлом с накопителя
             ACTIVE_CLIENTS[ip].update(extra)
     _ensure_keepalive()
@@ -298,6 +330,37 @@ _INTERNAL_HDR = "X-Dlna-Emu-Internal"
 _INTERNAL_KEY = secrets.token_hex(16)
 
 
+# BridgeCo accepts short ASCII resource URLs. Keep the original encoded
+# path server-side, still checked by FilesLibrary on every request.
+from collections import OrderedDict
+_BRIDGE_FILES = OrderedDict()
+_BRIDGE_LOCK = threading.Lock()
+
+def _bridge_resource(m):
+    from urllib.parse import unquote
+    rel = m["rel"]
+    if rel.endswith(("/tc.flac","/tc.mp3")):
+        return m[0]
+    ext = os.path.splitext(unquote(rel))[1].lower()
+    from .files_lib import AUDIO_EXT
+    if ext not in AUDIO_EXT:
+        return m[0]
+    key = hashlib.sha256(rel.encode()).hexdigest()[:32] + ext
+    with _BRIDGE_LOCK:
+        _BRIDGE_FILES[key] = rel
+        _BRIDGE_FILES.move_to_end(key)
+        if len(_BRIDGE_FILES) > 32768:
+            _BRIDGE_FILES.popitem(last=False)
+    return m["head"].replace(' duration="0:00:00.000"', '') + '/stream/bridge/' + key + '</res>'
+
+
+def _bridge_didl(xml, ua):
+    if 'bridgeco-dmp' not in ua.lower():
+        return xml
+    return re.sub(r'(?P<head><res [^>]+>https?://[^/<>]+)/stream/(?:file|local)/(?P<rel>[^<>?]+)</res>',
+                  _bridge_resource, xml)
+
+
 class DLNAHandler(BaseHTTPRequestHandler):
     server_version = "DLNA-emu/0.1"
     protocol_version = "HTTP/1.1"
@@ -359,7 +422,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
         self.send_header("EXT", "")
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            self._write_audio(body)
 
     # ---------- Range helpers -----------------------------------------
 
@@ -411,7 +474,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(chunk)
+                self._write_audio(chunk)
         except self._CONN_ERRORS:
             log.debug("range send: client aborted")
 
@@ -419,10 +482,38 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
     _TAGFILTER_PATH_RE = re.compile(r"^/stream/(?!radio/)")
 
+    _rate_probe = None
+
+    def _prepare_rate(self):
+        entry=getattr(_REQ,"rate_entry",None)
+        if self.command!="GET" or entry is None or self._tc_internal:return
+        from .stream_rate import Probe
+        ip=self.client_address[0]
+        def publish(codec,rate,avg):
+            with _ACTIVE_LOCK:
+                if ACTIVE_CLIENTS.get(ip) is not entry:return
+                if codec:entry["audio_format"]=codec
+                if rate and not (avg and entry.get("bitrate_estimated") is False):
+                    entry.update(bitrate_kbps=rate,bitrate_estimated=avg)
+        raw=b"".join(getattr(self,"_headers_buffer",[]) or [])
+        self._rate_probe=Probe(raw,getattr(self.server,"tree",None),ip,entry,publish)
+
+    def _write_audio(self,data):
+        probe=self._rate_probe
+        if probe is not None and not probe.done:
+            try:probe.feed(data)
+            except Exception:
+                self._rate_probe=None
+                log.debug("audio header unavailable",exc_info=True)
+        return self.wfile.write(data)
+
     def end_headers(self):
         """Если включён транслит — тело аудиопотока пойдёт через TagStreamFilter (см. tagstream.py):
         теги артист/трек/альбом внутри файла (ID3/FLAC/M4A) подменяются латиницей, размер потока не меняется."""
         self._tag_filter_teardown()                         # второй ответ в том же запросе — без двойной обёртки
+        self._rate_probe=None
+        try:self._prepare_rate()
+        except Exception:log.debug("audio rate unavailable",exc_info=True)
         filt = None
         try:
             filt = self._tag_filter_prepare()
@@ -494,6 +585,13 @@ class DLNAHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         client_ip = self.client_address[0] if self.client_address else ""
         is_stream = (not head_only) and path.startswith("/stream/")
+        if is_stream and not self._tc_internal:
+            with _pending_lock:
+                pending = _pending_streams.get((client_ip, unquote(path)))
+                if pending is not None:
+                    pending.set()
+        _REQ.is_wave = path.startswith(("/stream/deezer_flow/", "/stream/yandex-wave/")) or "dlna_wave=1" in urlparse(self.path).query.split("&")
+        _REQ.rate_entry = None
         _REQ.head = bool(head_only)
         _REQ.started = False
         try:
@@ -572,6 +670,14 @@ class DLNAHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        # A renderer probes the resource before playback. Do not fetch the song
+        # or advance the active queue for this request.
+        if head_only and re.fullmatch(r"/stream/drivemusic/[0-9]+", path):
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         if self._try_usb_substitute(path, head_only):
             return
 
@@ -617,7 +723,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self._stream_akniga_full(m.group(1))
             return
 
-        m = re.match(r"^/stream/yandex/(?:a(\d+)/)?(\d+)$", path)
+        m = re.match(r"^/stream/yandex/(?:a(\d+)/)?((?:[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}))$", path)
         if m:
             with self._account("yandex", m.group(1)):
                 self._stream_yandex(m.group(2))
@@ -655,6 +761,14 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self._stream_net(m.group(1), m.group(2))
             return
 
+        if path.startswith("/stream/bridge/"):
+            with _BRIDGE_LOCK:
+                encoded = _BRIDGE_FILES.get(path[len("/stream/bridge/"):])
+            if not encoded:
+                self._send(404, b"Refresh DLNA folder", "text/plain")
+                return
+            self._stream_local_path(encoded)
+            return
         m = re.match(r"^/stream/file/(.+)$", path)
         if m:
             self._stream_local_path(m.group(1))
@@ -705,6 +819,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             crit = _xml_arg(text, "SearchCriteria") or ""
             extra = f"Search cid={_human(oid)!r} criteria={_human(crit, 150)!r}"
         self._trace("POST", extra)
+        self._soap_started = time.monotonic()
 
         if "ContentDirectory" in path or "ContentDirectory" in soap_action:
             self._content_directory(soap_action, text)
@@ -882,7 +997,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     chunk = fh.read(min(64 * 1024, left))
                     if not chunk:
                         break                               # файл «закончился» раньше размера — см. предупреждение ниже
-                    self.wfile.write(chunk)
+                    self._write_audio(chunk)
                     sent += len(chunk)
                     left -= len(chunk)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
@@ -967,7 +1082,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             chunk = first
             while chunk:
                 self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                self.wfile.write(chunk)
+                self._write_audio(chunk)
                 self.wfile.write(b"\r\n")
                 sent += len(chunk)
                 chunk = proc.stdout.read1(64 * 1024)
@@ -1048,7 +1163,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         chunk = reader.read(64 * 1024)
                         if not chunk:
                             break
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                 except self._CONN_ERRORS:
                     pass
                 return True
@@ -1140,6 +1255,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
         if not st:
             self._send(404, b"station not found", "text/plain")
             return
+        if self.command == "HEAD":
+            self._proxy_radio(st)
+            return
         try:
             client_ip = self.client_address[0] if self.client_address else ""
             update_active_client(client_ip, "radio", st.name, f"radio:{pid}:{index}",
@@ -1180,6 +1298,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
             return
         log.info("vtuner %s «%s» → %s", sid, name, stream.url)
         st = RadioStation(name=name, url=stream.url, playlist=VTUNER_PID, logo=stream.logo or "")
+        if self.command == "HEAD":
+            self._proxy_radio(st)
+            return
         try:
             client_ip = self.client_address[0] if self.client_address else ""
             update_active_client(client_ip, "radio", st.name, "", station_url=st.url)
@@ -1232,7 +1353,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             for chunk in it:
                 try:
-                    self.wfile.write(chunk)
+                    self._write_audio(chunk)
                     self.wfile.flush()
                 except self._CONN_ERRORS:
                     break
@@ -1375,7 +1496,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         break
             else:
@@ -1384,7 +1505,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -1434,25 +1555,42 @@ class DLNAHandler(BaseHTTPRequestHandler):
             pass
         data, mime, content_length, is_resp = result
 
-        # Если размер известен и файл разумный — качаем целиком и отдаём
-        # с Content-Length + Range. Тогда работает перемотка.
-        # Если размер неизвестен/слишком большой — стримим как раньше.
-        if content_length and content_length <= 64 * 1024 * 1024:
+        # Stream immediately, including for Range: bytes=0-. Do not hold an
+        # entire album track in the Android process before replying.
+        if content_length:
             try:
-                body = b"".join(data.iter_content(chunk_size=64 * 1024))
-                self._serve_bytes_with_range(body, mime or "audio/mpeg")
-                return
+                bounds = self._parse_range(content_length)
+                if bounds is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{content_length}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start, end, partial = bounds
+                self.send_response(206 if partial else 200)
+                self.send_header("Content-Type", mime or "audio/mpeg")
+                self.send_header("Content-Length", str(end-start+1))
+                self.send_header("Accept-Ranges", "bytes")
+                if partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{content_length}")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                offset = 0
+                for chunk in data.iter_content(chunk_size=16384):
+                    if offset + len(chunk) > start:
+                        self._write_audio(chunk[max(0, start-offset):end-offset+1])
+                    offset += len(chunk)
+                    if offset > end:
+                        break
+                if offset <= end:
+                    log.warning("DriveMusic %s: truncated at %s of %s", track_id, offset, end+1)
             except self._CONN_ERRORS:
-                log.debug("drivemusic buffer: client aborted %s", track_id)
-                return
-            except Exception as e:
-                log.warning("drivemusic buffer %s: %s", track_id, e)
-                # падаем на стриминг ниже
+                log.debug("drivemusic: client disconnected")
+            except Exception as exc:
+                log.warning("DriveMusic %s: %s", track_id, exc)
             finally:
-                try:
-                    data.close()
-                except Exception:
-                    pass
+                data.close()
+            return
 
         # Стриминг (без Range)
         try:
@@ -1472,7 +1610,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         break
             else:
@@ -1481,7 +1619,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -1576,7 +1714,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     continue
                 try:
-                    self.wfile.write(chunk)
+                    self._write_audio(chunk)
                     sent += len(chunk)
                 except self._CONN_ERRORS as e:
                     why = f"ресивер закрыл соединение ({type(e).__name__})"
@@ -1674,7 +1812,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                             continue
                     chunk = chunk[: length - sent]
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         log.debug("akniga stream: client aborted %s/%s", bid, index)
                         return
@@ -1733,7 +1871,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                    self.wfile.write(chunk)
+                    self._write_audio(chunk)
                     self.wfile.write(b"\r\n")
                 except self._CONN_ERRORS:
                     break
@@ -1768,15 +1906,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
         )
         self._send(410, msg, "text/plain")
 
-    def _stream_yandex(self, track_id: str):
-        """Стрим Яндекс.Музыки с режимами chunked | buffered | auto.
-
-        auto (по умолчанию): пытаемся скачать трек целиком за buffer_timeout сек
-        и отдать с Content-Length + Range — так работают старые ресиверы
-        (Yamaha RX-V777 и т.п.). Если не успели — fallback на chunked.
-        buffered: всегда буферизуем (с таймаутом).
-        chunked: сразу стримим без буфера.
-        """
+    def _yandex_started(self, track_id):
         try:
             client_ip = self.client_address[0] if self.client_address else ""
             oid = f"yandex:tr:{track_id}"
@@ -1794,8 +1924,20 @@ class DLNAHandler(BaseHTTPRequestHandler):
         except Exception as e:
             log.debug("wave ensure on stream: %s", e)
 
+    def _stream_yandex(self, track_id: str):
+        """Стрим Яндекс.Музыки с режимами chunked | buffered | auto.
+
+        auto (по умолчанию): пытаемся скачать трек целиком за buffer_timeout сек
+        и отдать с Content-Length + Range — так работают старые ресиверы
+        (Yamaha RX-V777 и т.п.). Если не успели — fallback на chunked.
+        buffered: всегда буферизуем (с таймаутом).
+        chunked: сразу стримим без буфера.
+        """
         ya: YandexMusicClient = self.server.yandex  # type: ignore
-        result = ya.open_stream(track_id)
+        requested = (self.headers.get("Range") or "").strip()
+        if not re.fullmatch(r"bytes=(?:[0-9]{1,18}-[0-9]{0,18}|-[0-9]{1,18})", requested):
+            requested = ""
+        result = ya.open_stream(track_id, requested) if requested else ya.open_stream(track_id)
         if not result:
             self._send(503, b"stream unavailable", "text/plain")
             return
@@ -1805,19 +1947,56 @@ class DLNAHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             clen = None
 
+        # A renderer can probe the next track without playing it. Do not
+        # advance history or the wave for a probe or failed upstream response.
+        if resp.status_code == 416:
+            resp.close()
+            self.send_response(416)
+            if resp.headers.get("Content-Range"):
+                self.send_header("Content-Range", resp.headers["Content-Range"])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if resp.status_code == 206:
+            cr = resp.headers.get("Content-Range", "")
+            match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", cr)
+            if (not match or not requested or
+                    self._parse_range(int(match[3])) != (int(match[1]), int(match[2]), True)):
+                resp.close()
+                self._send(502, b"invalid upstream range", "text/plain")
+                return
+            clen = int(match[2]) - int(match[1]) + 1
+        if self.command == "HEAD":
+            resp.close()
+            self.send_response(resp.status_code)
+            self.send_header("Content-Type", mime or "audio/mpeg")
+            if clen is not None:
+                self.send_header("Content-Length", str(clen))
+            if resp.status_code == 206:
+                self.send_header("Content-Range", cr)
+            if clen:
+                self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        # Small DLNA format probes must not move the playback queue.
+        probe = re.fullmatch(r"bytes=0-([0-9]+)", requested)
+        if not (probe and int(probe[1]) <= 1023):
+            self._yandex_started(track_id)
         mode = getattr(ya, "stream_mode", "auto") or "auto"
         mode = str(mode).lower().strip()
         timeout = float(getattr(ya, "buffer_timeout", 6.0) or 6.0)
         max_buf = 64 * 1024 * 1024  # 64 MB
 
-        want_buffer = mode in ("auto", "buffered")
-        if mode == "auto" and clen and clen > max_buf:
+        want_buffer = resp.status_code == 200 and mode in ("auto", "buffered")
+        if clen and clen > max_buf:
             want_buffer = False
 
         if want_buffer:
             try:
                 body = self._read_with_timeout(resp, timeout=timeout, max_bytes=max_buf)
-                if body is not None and len(body) > 0:
+                if body and (not clen or len(body) == clen):
                     self._serve_bytes_with_range(body, mime or "audio/mpeg")
                     return
                 # body is None → timeout/fail, fall through to chunked (if auto)
@@ -1846,10 +2025,27 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 clen = None
 
         try:
-            self.send_response(200)
+            skip = 0
+            partial = resp.status_code == 206
+            if requested and clen and not partial:
+                # The CDN ignored Range. Limit the response locally, even for
+                # large FLAC tracks which do not fit in the Android buffer.
+                bounds = self._parse_range(clen)
+                if bounds is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{clen}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                skip, end, partial = bounds
+                cr = f"bytes {skip}-{end}/{clen}"
+                clen = end - skip + 1
+            self.send_response(206 if partial else 200)
             self.send_header("Content-Type", mime or "audio/mpeg")
             self.send_header("Connection", "close")
-            self.send_header("Accept-Ranges", "none")
+            self.send_header("Accept-Ranges", "bytes" if clen else "none")
+            if partial:
+                self.send_header("Content-Range", cr)
             if clen:
                 self.send_header("Content-Length", str(clen))
             else:
@@ -1858,11 +2054,20 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
             iterator = resp.iter_content(chunk_size=16 * 1024)
             if clen:
+                remaining = clen
                 for chunk in iterator:
+                    if skip:
+                        n = min(len(chunk), skip)
+                        chunk = chunk[n:]
+                        skip -= n
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        part = chunk[:remaining]
+                        self._write_audio(part)
+                        remaining -= len(part)
+                        if not remaining:
+                            break
                     except self._CONN_ERRORS:
                         break
             else:
@@ -1871,7 +2076,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -1981,7 +2186,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         break
             else:
@@ -1990,7 +2195,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -2088,7 +2293,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         break
             else:
@@ -2097,7 +2302,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -2211,7 +2416,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except (BrokenPipeError, ConnectionResetError):
                         break
             else:
@@ -2220,7 +2425,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(b"%x\r\n" % len(chunk))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except (BrokenPipeError, ConnectionResetError):
                         break
@@ -2311,7 +2516,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         continue
                     try:
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                     except self._CONN_ERRORS:
                         break
             else:
@@ -2320,7 +2525,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         continue
                     try:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
+                        self._write_audio(chunk)
                         self.wfile.write(b"\r\n")
                     except self._CONN_ERRORS:
                         break
@@ -2457,7 +2662,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                 chunk = reader.read(64 * 1024)
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                self._write_audio(chunk)
         except self._CONN_ERRORS:
             log.debug("net stream: client aborted")
         except Exception as e:
@@ -2535,7 +2740,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                                      for root in roots)
                     except Exception:
                         is_usb = False
-            if is_usb:
+            if is_usb and not self.path.startswith("/stream/bridge/"):
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(size))
@@ -2551,7 +2756,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                             chunk = f.read(64 * 1024)
                             if not chunk:
                                 break
-                            self.wfile.write(chunk)
+                            self._write_audio(chunk)
                             sent += len(chunk)
                 finally:
                     # сколько реально отдано: по этому видно, докуда дослушал (пауза/стоп не накручивают время)
@@ -2591,7 +2796,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     chunk = f.read(min(64 * 1024, remaining))
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    self._write_audio(chunk)
                     remaining -= len(chunk)
         except self._CONN_ERRORS:
             log.debug("local stream: client aborted")
@@ -2611,14 +2816,27 @@ class DLNAHandler(BaseHTTPRequestHandler):
             f"</u:{action}Response>"
             "</s:Body></s:Envelope>"
         )
-        data = xml.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", 'text/xml; charset="utf-8"')
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.send_header("EXT", "")
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_soap_result(action, 200, xml.encode("utf-8"), 'text/xml; charset="utf-8"')
+
+    def _send_soap_result(self, action, code, data, content_type):
+        # Catch disconnects only at the HTTP write boundary. A failed
+        # upstream request in tree.browse must still produce a real error.
+        self.close_connection = True
+        started = getattr(self, "_soap_started", time.monotonic())
+        prepared = time.monotonic()
+        result = str(code)
+        try:
+            self._send(code, data, content_type)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError) as exc:
+            result = type(exc).__name__
+        except OSError:
+            # Headers may already be on the wire. Never send a second response.
+            result = "write-error"
+            log.exception("DLNA SOAP %s: ошибка записи ответа", action)
+        finally:
+            trace_log.debug("[%s] SOAP %s result=%s prepare=%.0fms write=%.0fms",
+                            self.client_address[0] if self.client_address else "?", action, result,
+                            (prepared - started) * 1000, (time.monotonic() - prepared) * 1000)
 
     def _content_directory(self, soap_action: str, body: str):
         action = soap_action.split("#")[-1] if "#" in soap_action else soap_action
@@ -2638,7 +2856,21 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     RADIO_LIST_BROWSED[client_ip] = time.time()
                 if flag == "BrowseMetadata":
                     # Слот Flow — item с реальным названием (не container «Flow»)
-                    if object_id.startswith("deezer:flowslot:"):
+                    if object_id.startswith("file:"):
+                        rel = object_id.split(":", 1)[1]
+                        f = tree.files.resolve_file(rel) if tree.files else None
+                        didl = tree._empty_didl()
+                        n = total = 0
+                        if f:
+                            from .files_lib import mime_for
+                            from urllib.parse import quote
+                            parent = "files:" + quote(str(f.parent), safe="")
+                            if len(tree.files.roots) == 1 and f.parent == tree.files.roots[0]:
+                                parent = "files"
+                            item = tree._item(object_id, parent, f.name, tree.base_url+"/stream/file/"+rel, mime=mime_for(f.name))
+                            didl = self._transcode_didl(didl.replace("</DIDL-Lite>", item+"</DIDL-Lite>"))
+                            n = total = 1
+                    elif object_id.startswith("deezer:flowslot:"):
                         # deezer:flowslot:<cfg>:<index>
                         parts = object_id.split(":")
                         cfg_key = parts[2] if len(parts) > 2 else "default"
@@ -2745,7 +2977,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     _human(object_id), flag, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(_shorten_ids(_translit.translit_didl(didl)))}</Result>"
+                    f"<Result>{escape(_shorten_ids(_bridge_didl(_translit.translit_didl(didl), self.headers.get('User-Agent', ''))))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     f"<UpdateID>{upd}</UpdateID>"
@@ -2792,7 +3024,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
                     container_id, query, n, total,
                 )
                 inner = (
-                    f"<Result>{escape(_shorten_ids(_translit.translit_didl(didl)))}</Result>"
+                    f"<Result>{escape(_shorten_ids(_bridge_didl(_translit.translit_didl(didl), self.headers.get('User-Agent', ''))))}</Result>"
                     f"<NumberReturned>{n}</NumberReturned>"
                     f"<TotalMatches>{total}</TotalMatches>"
                     "<UpdateID>1</UpdateID>"
@@ -2830,8 +3062,8 @@ class DLNAHandler(BaseHTTPRequestHandler):
             log.warning("unsupported CD action: %s", action)
             self._soap_response(action or "Browse", "")
         except Exception:
-            log.error("ContentDirectory error:\n%s", traceback.format_exc())
-            self._send(500, b"error", "text/plain")
+            log.exception("ContentDirectory error")
+            self._send_soap_result(action, 500, b"error", "text/plain")
 
     def _connection_manager(self, soap_action: str):
         action = soap_action.split("#")[-1] if "#" in soap_action else soap_action

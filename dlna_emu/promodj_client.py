@@ -146,6 +146,11 @@ class PdUser:
     country: str = ""
 
 
+# Подписи всех встреченных треков: по ним ищется копия на накопителе, откуда бы трек ни запустили
+# (поиск, веб-панель, приложение), даже если список ресивера его не содержит.
+_SEEN_TRACKS: dict = {}
+
+
 @dataclass
 class PdTrack:
     id: str
@@ -156,8 +161,18 @@ class PdTrack:
     styles: str = ""
     duration: int = 0
 
+    def __post_init__(self):
+        if self.id and self.artist and self.title:
+            _SEEN_TRACKS.pop(str(self.id), None)
+            _SEEN_TRACKS[str(self.id)] = self
+            while len(_SEEN_TRACKS) > 5000:
+                _SEEN_TRACKS.pop(next(iter(_SEEN_TRACKS)), None)
+
 
 class PromoDjClient:
+    def get_cached_track(self, track_id: str):
+        return _SEEN_TRACKS.get(str(track_id))
+
     def __init__(
         self,
         enabled: bool = True,

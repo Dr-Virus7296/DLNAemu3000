@@ -48,7 +48,8 @@ UA = (
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 
-_HRES_PASSWORD = b"EKxtcg46V"
+# Пароли расшифровки «res» из JS плеера сайта (он их время от времени меняет) — пробуем по очереди.
+_HRES_PASSWORDS = (b"5Z7EGM9MaLvAlAWi69U4fzW4", b"ymXEKzvUkuo5G03.1C159BD535E9793", b"EKxtcg46V")
 
 _TAG = re.compile(r"<[^>]+>")
 _KEY_RE = re.compile(r"LIVESTREET_SECURITY_KEY\s*=\s*'([a-fA-F0-9]+)'")
@@ -169,12 +170,16 @@ def _decrypt_hres(hres: str) -> str:
     ct = base64.b64decode(str(data["ct"]).replace("\\/", "/"))
     iv = bytes.fromhex(data["iv"])
     salt = bytes.fromhex(data["s"])
-    key, _ = _evp_bytes_to_key(_HRES_PASSWORD, salt)
-    raw = unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(ct), 16)
-    url = raw.decode("utf-8", errors="replace").strip().strip('"').replace("\\", "")
-    if not url.startswith("http"):
-        raise ValueError("hres is not a url")
-    return url
+    for password in _HRES_PASSWORDS:
+        key, _ = _evp_bytes_to_key(password, salt)
+        try:
+            raw = unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(ct), 16)
+            url = raw.decode("utf-8").strip().strip('"').replace("\\", "")
+        except ValueError:          # не тот пароль: ошибка padding или не UTF-8
+            continue
+        if url.startswith("http"):
+            return url
+    raise ValueError("не удалось расшифровать ссылку: сайт сменил пароль плеера")
 
 
 def _clean(s: str) -> str:
@@ -621,7 +626,7 @@ class AknigaClient:
         with self._lock:
             cached = self._books.get(slug)
         if (
-            cached and cached.bid and cached.mp3 and cached.chapters
+            cached and cached.bid and cached.mp3
             and not force and time.time() - cached.fetched_at < self.cache_sec
         ):
             return cached
@@ -635,7 +640,7 @@ class AknigaClient:
         # Негативный кэш: недавно уже была ajax-ошибка — не долбим сайт.
         with self._lock:
             fail_ts = self._ajax_failed.get(slug)
-        if fail_ts and (time.time() - fail_ts) < self.cache_sec and not force:
+        if fail_ts and (time.time() - fail_ts) < min(30, self.cache_sec) and not force:
             log.debug("akniga: %s — недавно была ошибка, пропускаю", slug)
             return cached
 

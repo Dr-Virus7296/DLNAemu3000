@@ -142,6 +142,12 @@ class AknigaProvider(ServiceProvider):
         if getattr(book, "closed", False) and not book.mp3:
             log.info("akniga: %s — закрыта по подписке, глав нет", slug)
             return out
+        # A catalog card is also returned when the audio request failed.
+        # Never turn the card alone into a DLNA item or save it in the queue.
+        if not (book.bid and str(book.bid).isascii() and str(book.bid).isdigit()
+                and str(book.mp3 or "").strip().startswith(("https://", "http://"))):
+            log.warning("Akniga · %s · нет адреса аудио или номера книги, запуск отменён", slug)
+            return out
         album = book.title
         artist = book.performer or book.author
         if not self.t.akniga.ffmpeg_ok or len(book.chapters) <= 1:

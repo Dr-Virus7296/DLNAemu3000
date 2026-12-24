@@ -113,6 +113,7 @@ class ContentTree:
         self.zvuk = zvuk or ZvukClient()
         self.kion = kion or KionMusicClient()
         self.zaycev = zaycev or ZaycevClient(enabled=False)
+        self.search_queues = {}
         self.base_url = base_url.rstrip("/")
         # Пулы аккаунтов (если в ContentTree передали обычные клиенты — работаем как раньше)
         self._pools: Dict[str, AccountPool] = {
@@ -3167,7 +3168,16 @@ class ContentTree:
                 items.append(self._container(PROMODJ, ROOT, "PromoDJ", 4))
             if self.zaycev and self.zaycev.enabled:
                 items.append(self._container(ZAYCEV, ROOT, "Zaycev.net", 5))
+            queue=self.search_queues.get(self._request_client_ip())
+            if queue:
+                items.append(self._container("searchqueue",ROOT,queue[0],len(queue[1])))
             return items
+
+        if object_id=="searchqueue":
+            from .search_queue import label
+            queue=self.search_queues.get(self._request_client_ip())
+            return [self._item(t["oid"],object_id,label(t),t["url"],t["mime"],t["artist"],
+                               t["duration"],t["album"]) for t in queue[1]] if queue else []
 
         svc_r, _sep, rest_r = object_id.partition(":")
         if svc_r in self.RECENT_SERVICES:
@@ -3188,11 +3198,65 @@ class ContentTree:
                 return p._radio_count()
         return len(self.radio.list_playlists()) if self.radio else 0
 
+    # ---------- путь к папке: откуда запустили то, что играет ----------
+
+    PARENTS_KEEP = 20000
+
+    def _note_parent(self, oid: str, parent: str, title: str) -> None:
+        """Запомнить, в какой папке показана папка oid (только RAM)."""
+        if not oid or oid == parent or oid.startswith(self.SAVECUR_PREFIX) or ":current" in parent:
+            return
+        known = self.__dict__.setdefault("_parents", {})
+        known.pop(oid, None)
+        known[oid] = (parent, title)
+        while len(known) > self.PARENTS_KEEP:
+            try:
+                known.pop(next(iter(known)), None)
+            except (StopIteration, RuntimeError):
+                break
+
+    def chain_of(self, oid: str) -> List[dict]:
+        """[{id, title}] от корня до oid по запомненным папкам; [] — путь неизвестен."""
+        known = self.__dict__.get("_parents") or {}
+        if oid not in known:          # у аккаунтов №2+ в id есть «:aN»
+            oid = next((k for k in list(known) if re.sub(r":a\d+(?=:|$)", "", k, count=1) == oid), oid)
+        chain, seen = [], set()
+        while oid and oid != "0":
+            if oid in seen or oid not in known:
+                return []
+            seen.add(oid)
+            parent, title = known[oid]
+            chain.append({"id": oid, "title": title})
+            oid = parent
+        return chain[::-1]
+
+    def playing_source(self, service: str, track_oid: str, client_ip: str = "") -> Tuple[str, str]:
+        """(id папки каталога, название списка), откуда взят играющий трек; ("", "") — неизвестно."""
+        match = self._oid_matcher(service, track_oid)
+        svc = self._svc_key(service)
+        key = self._current_key(svc, client_ip or None)
+        with self._current_lock:
+            active = self._active_fid.get(key)
+            entries = sorted(self._current.get(key) or self._current.get(svc) or [],
+                             key=lambda f: 0 if f.get("id") == active else 1)
+            if self._last_browsed.get(key):
+                entries.append(self._last_browsed[key])
+            entries += list(self._browsed_hist.get(key) or [])
+            entries += list(self._web_browsed.get(key) or [])
+        for e in entries:
+            src = str(e.get("src") or "")
+            if src and ":current" not in src and any(match(t) for t in e.get("tracks") or []):
+                return src, str(e.get("title") or "")
+        return "", ""
+
     def _container(self, oid: str, parent: str, title: str, child_count: int = 0) -> str:
         oid, parent = self._acc_id(oid), self._acc_id(parent)
+        self._note_parent(oid, parent, title)
+        # Unknown child count is optional in DIDL. Zero means an empty folder.
+        count_attr = "" if not child_count and (oid == "files" or oid.startswith("files:")) else f'childCount="{int(child_count)}"'
         return (
             f'<container id="{_esc(oid)}" parentID="{_esc(parent)}" restricted="1" '
-            f'childCount="{int(child_count)}">'
+            f'{count_attr}>'
             f"<dc:title>{_esc(title)}</dc:title>"
             f"<upnp:class>object.container.storageFolder</upnp:class>"
             f"</container>"

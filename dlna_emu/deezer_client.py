@@ -70,6 +70,7 @@ class DzTrack:
     artist: str
     duration: int = 0
     album: str = ""
+    album_id: str = ""
 
 
 @dataclass
@@ -90,6 +91,8 @@ class DeezerClient(DeezerExploreMixin):
         unavailable_ttl_sec: int = 7 * 24 * 3600,
     ):
         self.arl = (arl or "").strip()
+        self._login_lock = threading.Lock()
+        self.login_status = ("unknown", 0, 0.0)  # исход, гостевые ответы подряд, время проверки
         # "auto" | "flac" | "mp3_320" | "mp3_128" — из config.yaml
         q = (quality or "auto").strip().lower()
         if q in ("mp3", "320"):
@@ -150,15 +153,30 @@ class DeezerClient(DeezerExploreMixin):
         return data
 
     def login(self) -> bool:
+        with self._login_lock:
+            return self._login_locked()
+
+    def _login_locked(self) -> bool:
         if not self.arl:
             log.info("Deezer ARL not set — Deezer folder disabled")
             return False
         try:
             data = self._gw("deezer.getUserData", api_token="")
             results = data.get("results") or {}
-            self._api_token = results.get("checkForm") or results.get("checkFormLogin") or ""
+            token = results.get("checkForm") or results.get("checkFormLogin") or ""
             user = results.get("USER") or {}
-            self._user_id = str(user.get("USER_ID") or results.get("USER_ID") or "")
+            uid = user.get("USER_ID", results.get("USER_ID"))
+            if not data.get("error") and str(uid) == "0":
+                self._api_token = self._user_id = self._license_token = ""
+                self.login_status = ("guest", self.login_status[1] + 1, time.time())
+                log.warning("Deezer returned a guest profile")
+                return False
+            if data.get("error") or not token or not str(uid).isdigit() or int(uid) <= 0:
+                self.login_status = ("unverified", 0, time.time())
+                log.warning("Deezer profile could not be verified")
+                return False
+            self._api_token = token
+            self._user_id = str(uid)
             self._user_name = (
                 user.get("BLOG_NAME")
                 or user.get("USER_NAME")
@@ -183,13 +201,12 @@ class DeezerClient(DeezerExploreMixin):
                 "Deezer quality caps: flac=%s mp3_320=%s (cfg=%s)",
                 self._can_flac, self._can_320, self.quality,
             )
-            if not self._api_token or not self._user_id or self._user_id == "0":
-                log.error("Deezer login failed — check ARL")
-                return False
+            self.login_status = ("ok", 0, time.time())
             log.info("Deezer login OK user=%s id=%s", self._user_name, self._user_id)
             return True
         except Exception as e:
-            log.error("Deezer login: %s", e)
+            self.login_status = ("unverified", 0, time.time())
+            log.error("Deezer login: %s", type(e).__name__)
             return False
 
     def ensure_login(self) -> bool:
@@ -408,7 +425,7 @@ class DeezerClient(DeezerExploreMixin):
         if self.ensure_login():
             try:
                 data = self._gw("search.music", {
-                    "query": q, "type": "track", "nb": limit, "start": 0,
+                    "query": q, "type": "track", "filter": "TRACK", "nb": limit, "start": 0,
                 })
                 results = data.get("results") or {}
                 items = (
@@ -436,6 +453,7 @@ class DeezerClient(DeezerExploreMixin):
                         artist=str(artist).strip(),
                         duration=int(it.get("DURATION") or it.get("duration") or 0),
                         album=str(album).strip(),
+                        album_id=str(it.get("ALB_ID") or (it.get("album") or {}).get("id") or ""),
                     ))
             except Exception as e:
                 log.warning("search gw: %s", e)
@@ -457,6 +475,7 @@ class DeezerClient(DeezerExploreMixin):
                         title=(it.get("title") or "").strip(),
                         artist=((it.get("artist") or {}).get("name") or "").strip(),
                         duration=int(it.get("duration") or 0),
+                        album_id=str((it.get("album") or {}).get("id") or ""),
                         album=((it.get("album") or {}).get("title") or "").strip(),
                     ))
             except Exception as e:
@@ -482,7 +501,7 @@ class DeezerClient(DeezerExploreMixin):
         if self.ensure_login():
             try:
                 data = self._gw("search.music", {
-                    "query": q, "type": "artist", "nb": limit, "start": 0,
+                    "query": q, "type": "artist", "filter": "ARTIST", "nb": limit, "start": 0,
                 })
                 results = data.get("results") or {}
                 items = (
@@ -550,7 +569,7 @@ class DeezerClient(DeezerExploreMixin):
         if self.ensure_login():
             try:
                 data = self._gw("search.music", {
-                    "query": q, "type": "album", "nb": limit, "start": 0,
+                    "query": q, "type": "album", "filter": "ALBUM", "nb": limit, "start": 0,
                 })
                 results = data.get("results") or {}
                 items = (
@@ -679,6 +698,7 @@ class DeezerClient(DeezerExploreMixin):
                     title=(it.get("title") or "").strip(),
                     artist=((it.get("artist") or {}).get("name") or "").strip(),
                     duration=int(it.get("duration") or 0),
+                    album_id=str((it.get("album") or {}).get("id") or ""),
                     album=((it.get("album") or {}).get("title") or "").strip(),
                 ))
         except Exception as e:
@@ -706,7 +726,7 @@ class DeezerClient(DeezerExploreMixin):
                     title=(it.get("title") or "").strip(),
                     artist=((it.get("artist") or {}).get("name") or "").strip(),
                     duration=int(it.get("duration") or 0),
-                    album=album_title,
+                    album=album_title, album_id=aid,
                 ))
         except Exception as e:
             log.warning("get_album_tracks %s: %s", aid, e)

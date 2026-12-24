@@ -390,6 +390,7 @@ class KionMusicClient:
                 "name": name,
                 "nb_album": counts.get("directAlbums") or 0,
                 "nb_tracks": counts.get("tracks") or 0,
+                "cover": (a.get("cover") or {}).get("uri") or a.get("ogImage") or "",
             })
         return out
 
@@ -420,6 +421,7 @@ class KionMusicClient:
                 "artist": artists,
                 "nb_tracks": al.get("trackCount") or 0,
                 "year": al.get("year") or "",
+                "cover": al.get("coverUri") or al.get("ogImage") or "",
             })
         return out
 

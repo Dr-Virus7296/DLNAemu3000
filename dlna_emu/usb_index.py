@@ -463,7 +463,7 @@ class UsbIndex:
                     lst = cl.get_tracks_by_ids([tid]) or []
                     if lst:
                         box.append((lst[0].artist, lst[0].title, lst[0].album))
-                elif site == "zaycev" and hasattr(cl, "get_cached_track"):
+                elif site in ("zaycev", "drivemusic", "promodj") and hasattr(cl, "get_cached_track"):
                     t = cl.get_cached_track(tid)
                     if t:
                         box.append((t.artist, t.title, t.album))

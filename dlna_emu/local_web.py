@@ -92,6 +92,7 @@ html.lp-show #lp-bar{display:flex}
 .lpp-tabs{display:flex;align-items:center;gap:6px;padding:12px;border-bottom:1px solid var(--line)}
 .lpp-tabs button[data-tab]{background:transparent;border:1px solid transparent;color:var(--muted);padding:8px 16px;border-radius:10px;
   font:inherit;font-size:13.5px;cursor:pointer}
+.lpp-tabs button[data-tab][hidden]{display:none!important}
 .lpp-tabs button[data-tab]:hover{color:var(--text)}
 .lpp-tabs button[data-tab].on{color:var(--text);background:var(--card2);border-color:var(--line2)}
 .lpp-panel{display:none;flex:1;min-height:0;flex-direction:column}
@@ -122,7 +123,7 @@ html.lp-show #lp-bar{display:flex}
 .qhead .qbtn{flex:none;font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer;white-space:nowrap}
 .qhead .qbtn:hover{background:var(--card2)}
 .qi .qa.ph{display:grid;place-items:center;color:var(--muted);font-size:18px}
-.lyr{flex:1 1 0;min-height:0;overflow-y:auto;position:relative;padding:30vh 28px;scrollbar-width:thin}
+.lyr{flex:1 1 0;min-height:0;overflow-y:auto;position:relative;padding:12vh 28px;scrollbar-width:thin}
 .lyr .msg{color:var(--muted);text-align:center;font-size:14px;padding:6px 0}
 .ln{font-size:24px;font-weight:700;line-height:1.3;margin:16px 0;color:color-mix(in srgb,var(--text) 30%,transparent);
   transition:color .3s,transform .3s;transform-origin:left center}
@@ -164,6 +165,7 @@ LISTEN_BODY = r"""
       <div class="lpp-t" id="lpp-t">Ничего не играет</div>
       <div class="lpp-s" id="lpp-s">Это вкладка «Этот браузер»: пока она открыта последней из вкладок воспроизведения,
         кнопки ▶ в Поиске и Каталогах запускают музыку здесь, в браузере. Радио всегда играет на ресивере.</div>
+      <div class="lpp-s" id="lpp-fmt"></div>
       <div class="lpp-prog"><span id="lpp-cur">0:00</span><input type="range" id="lpp-seek" min="0" max="1000" value="0"
         aria-label="Перемотка"><span id="lpp-dur">0:00</span></div>
       <div class="lpp-ctl">
@@ -174,11 +176,77 @@ LISTEN_BODY = r"""
         <button type="button" class="npg-b tg" id="lpp-rep" title="Повтор"><svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg><span class="one" id="lpp-one" hidden>1</span></button>
         <button type="button" class="npg-b" id="lpp-stop" title="Остановить и очистить очередь"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/></svg></button>
       </div>
+      <div class="dl-ctl" id="lpp-dlbox" style="display:none;margin:10px 0;justify-content:center">
+        <select class="dl-fmt" id="lpp-dlwhat" title="Что скачать"></select>
+        <select class="dl-fmt" id="lpp-dlfmt" title="Формат"></select>
+        <button type="button" class="small ghost" id="lpp-dl">&#11015; Скачать</button>
+      </div>
       <div class="lpp-vol">&#128264;<input type="range" id="lpp-vol" min="0" max="100" value="100" aria-label="Громкость"></div>
       <div class="lpp-hint">Музыку можно выбрать в <a href="/search" style="color:var(--text)">Поиске</a> или в Каталогах ниже.</div>
     </div>
   </div>
 </section>
+<section class="card" id="lsf" hidden>
+  <div class="qht" id="lsf-head"></div>
+  <input type="search" id="lsf-q" autocomplete="off" style="width:100%;margin:8px 0">
+  <div id="lsf-list" style="max-height:340px;overflow-y:auto"></div>
+</section>
+<script>
+(function(){
+  /* быстрый поиск: как на вкладке ресивера — на площадке играющего трека или по локальным файлам */
+  function $(i){return document.getElementById(i);}
+  var NAMES={deezer:'Deezer',yandex:'Яндекс.Музыка',kion:'КИОН Музыка',zvuk:'Звук',drivemusic:'DriveMusic',zaycev:'Zaycev.net'};
+  var enc=encodeURIComponent,site='',timer=0,seq=0;
+  function host(){return window.DLNALocal||(window.top!==window?window.top.DLNALocal:null);}
+  function update(){
+    var l=host(),it=l&&l.state().item,m=it&&it.stream.match(/^\/stream\/([a-z_]+)\//),s=m?m[1]:'';
+    if(s==='file'||s==='local'||s==='net')s='__local';
+    if(!it)s='__local';                       /* ничего не играет — ищем по своим файлам */
+    if(s!=='__local'&&!NAMES[s])s='';
+    $('lsf').hidden=!s;
+    if(s&&s!==site){site=s;seq++;$('lsf-q').value='';$('lsf-list').textContent='';
+      $('lsf-head').textContent=s==='__local'?'\uD83D\uDD0D Поиск в локальных файлах':'\uD83D\uDD0D Поиск на площадке: '+NAMES[s];
+      $('lsf-q').placeholder=s==='__local'?'Исполнитель, трек или папка':'Исполнитель или трек';}
+  }
+  function msg(t){$('lsf-list').textContent=t;}
+  function play(t,tracks,btn){
+    var path,f;
+    var rest=tracks.slice(tracks.indexOf(t),tracks.indexOf(t)+300);
+    if(site==='__local'){path='/api/files/play';f={cid:t.id,search_tracks:JSON.stringify(rest)};}
+    else{path='/search/play';f={site:site,type:'track',track_id:t.id,title:t.title,name:t.title,artist:t.artist||'',album:t.album||'',
+      duration:t.duration||0,query:$('lsf-q').value.trim(),page_url:t.page_url||'',album_id:t.album_id||'',search_tracks:JSON.stringify(rest)};}
+    btn.disabled=true;
+    fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:Object.keys(f).map(function(k){return enc(k)+'='+enc(f[k]);}).join('&')})
+      .then(function(r){return r.json();}).then(function(j){btn.disabled=false;if(!j.ok)msg(j.error||'не удалось запустить');})
+      .catch(function(){btn.disabled=false;msg('Нет связи с сервером');});
+  }
+  function run(){
+    var q=$('lsf-q').value.trim(),my=++seq;
+    if(q.length<2){msg('');return;}
+    msg('\u2026');
+    fetch(site==='__local'?'/api/files/search?q='+enc(q):'/api/search/tracks?site='+enc(site)+'&q='+enc(q),{cache:'no-store'})
+      .then(function(r){return r.json();}).then(function(j){
+        if(my!==seq)return;
+        if(!j||!j.ok){msg((j&&j.error)||'Ошибка поиска');return;}
+        if(!j.tracks.length){msg('Ничего не найдено');return;}
+        msg('');
+        j.tracks.forEach(function(t){
+          var row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)';
+          var n=document.createElement('div');n.style.cssText='flex:1;min-width:0;overflow-wrap:anywhere';n.textContent=t.title;
+          var sm=document.createElement('small');sm.style.cssText='display:block;color:var(--muted)';
+          sm.textContent=[t.artist,site==='__local'?t.folder:t.album].filter(Boolean).join(' \u00b7 ');n.appendChild(sm);
+          var b=document.createElement('button');b.type='button';b.className='small acc';b.textContent='\u25b6';b.title='Играть в этом браузере';
+          b.onclick=function(){play(t,j.tracks,b);};
+          row.appendChild(n);row.appendChild(b);$('lsf-list').appendChild(row);
+        });
+      }).catch(function(){if(my===seq)msg('Нет связи с сервером');});
+  }
+  $('lsf-q').addEventListener('input',function(){clearTimeout(timer);timer=setTimeout(run,450);});
+  $('lsf-q').addEventListener('keydown',function(e){if(e.key==='Enter'){clearTimeout(timer);run();}});
+  setInterval(update,700);
+})();
+</script>
 <section class="card lpp-lc" id="lpp-lc">
   <div class="lpp-tabs">
     <button type="button" class="on" data-tab="lyrics">Текст</button>
@@ -189,13 +257,14 @@ LISTEN_BODY = r"""
     <div class="lyr" id="lyr"><div class="msg">Ожидаю трек…</div></div>
     <div class="lyr-foot">
       <span id="lyr-src"></span>
+      <button type="button" id="lyr-re" title="Найти текст заново" style="border:1px solid var(--line2);background:transparent;color:var(--text);border-radius:14px;padding:4px 12px;cursor:pointer">&#8635; Найти заново</button>
       <span class="lyr-off" id="lyr-offbox" style="visibility:hidden" title="Сдвиг текста относительно музыки">
         <button type="button" id="lyr-m">&#8249;</button><span id="lyr-off">0,0 с</span><button type="button" id="lyr-p">&#8250;</button>
       </span>
     </div>
   </div>
   <div class="lpp-panel" id="lp-p-queue">
-    <div class="qhead"><span class="qht" id="lpp-qhead">Очередь пуста</span><div class="qbtns"><button type="button" class="qbtn" id="lpp-qbrowse" title="Каталоги: папки и треки">&#128193; Каталоги</button></div></div>
+    <div class="qhead"><span class="qht" id="lpp-qhead">Очередь пуста</span><div class="qbtns"><button type="button" class="qbtn" id="lpp-qbrowse" title="Путь по каталогам" aria-haspopup="menu">&#128193; Каталоги &#9662;</button></div></div>
     <div class="qlist" id="lpp-q"><span class="muted" style="padding:10px 16px">Пусто</span></div>
     <iframe class="lpp-cat auto-h" id="lpp-cat" hidden data-src="/browse?embed=1&amp;local=1" title="Каталоги"></iframe>
   </div>
@@ -203,9 +272,15 @@ LISTEN_BODY = r"""
 <script>
 (function(){
   function $(i){return document.getElementById(i);}
-  function L(){return window.DLNALocal;}
+  function L(){return window.DLNALocal||(window.top!==window?window.top.DLNALocal:null);}
   function fmt(s){s=Math.max(0,Math.floor(s||0));var m=Math.floor(s/60),h=Math.floor(m/60);s=s%60;
     return (h?h+':'+String(m%60).padStart(2,'0'):m)+':'+String(s).padStart(2,'0');}
+  function opts(id,list){
+    var s=$(id),sig=JSON.stringify(list);if(s.getAttribute('data-sig')===sig)return;
+    var keep=s.value;s.setAttribute('data-sig',sig);s.innerHTML='';
+    list.forEach(function(x){var o=document.createElement('option');o.value=x[0];o.textContent=x[1];s.appendChild(o);});
+    s.value=keep;if(!s.value)s.selectedIndex=0;s.style.display=list.length>1?'':'none';
+  }
   var drag=false,tabNow='lyrics',qBrowse=false,qHeadTxt='';
   function draw(){
     var l=L();if(!l)return;var st=l.state(),it=st.item;
@@ -213,6 +288,15 @@ LISTEN_BODY = r"""
     $('lpp-shuf').classList.toggle('on',st.shuf);$('lpp-rep').classList.toggle('on',st.rep!=='off');
     $('lpp-one').hidden=st.rep!=='one';
     $('lpp-vol').value=Math.round(st.vol*100);
+    $('lpp-fmt').textContent=st.quality||'';$('lpp-fmt').title=st.usb?'Играет файл с накопителя: '+st.usb:'';
+    var fm=(it&&!it.live&&!st.usb&&st.formats)||[];
+    $('lpp-dlbox').style.display=fm.length?'':'none';
+    if(fm.length){
+      opts('lpp-dlfmt',fm.map(function(f){return [f.id,f.label];}));
+      var one=/\/stream\/(drivemusic|zaycev)\//.test(it.stream);
+      opts('lpp-dlwhat',[['track','Трек']].concat(one?[]:[['album_of_track','Альбом']],st.q.length>1?[['playlist','Плейлист']]:[]));
+      $('lpp-dl').onclick=function(){l.download($('lpp-dlwhat').value,$('lpp-dlfmt').value);};
+    }
     if(!it){$('lpp-t').textContent='Ничего не играет';$('lpp-art').style.display='none';$('lpp-ph').style.display='';
       $('lpp-cur').textContent='0:00';$('lpp-dur').textContent='0:00';$('lpp-q').innerHTML='<span class=\"muted\" style=\"padding:10px 16px\">Пусто</span>';
       qHeadTxt='Очередь пуста';if(!qBrowse)$('lpp-qhead').textContent=qHeadTxt;$('lpp-q').removeAttribute('data-sig');return;}
@@ -292,14 +376,15 @@ LISTEN_BODY = r"""
       $('lyr-offbox').style.visibility='hidden';
     }else lyrMsg('Текст не найден');
   }
-  function loadLyrics(it,key,dur){
+  function loadLyrics(it,key,dur,re){
     lyrMsg('Ищу текст…');setTxt('lyr-src','');
     if(!it.title){lyrMsg('Нет названия трека');return;}
     if(it.live){lyrMsg('Для радио/потока текст недоступен');return;}
-    fetch('/api/lyrics?artist='+enc(it.artist)+'&title='+enc(it.title)+'&album='+enc(it.album)+'&duration='+Math.round(dur||0),{cache:'no-store'})
+    fetch('/api/lyrics?artist='+enc(it.artist)+'&title='+enc(it.title)+'&album='+enc(it.album)+'&duration='+Math.round(dur||0)+(re?'&refresh=1':''),{cache:'no-store'})
       .then(function(r){return r.json();}).then(function(res){if(key!==LS.key)return;renderLyrics(res,true);karaoke(true);})
       .catch(function(){if(key!==LS.key)return;lyrMsg('Не удалось получить текст');});
   }
+  $('lyr-re').addEventListener('click',function(){LS.key=null;LS.re=true;});
   function activeIdx(t){var a=LS.lines,lo=0,hi=a.length-1,r=-1;
     while(lo<=hi){var mid=(lo+hi)>>1;if(a[mid].t<=t){r=mid;lo=mid+1;}else hi=mid-1;}return r;}
   function scrollToLine(i,instant){
@@ -310,10 +395,14 @@ LISTEN_BODY = r"""
   function karaoke(force){
     var l=L();if(!l)return;var st=l.state(),it=st.item;
     var key=it?((it.artist||'')+'|'+(it.title||'')+'|'+(it.stream||'')):'';
+    /* аудиокнига: вкладки «Текст» нет вовсе */
+    var bk=!!it&&/akniga/.test((it.stream||'')+' '+(it.cover||''));
+    if(bk!==!!LS.book){LS.book=bk;document.querySelector('.lpp-tabs button[data-tab="lyrics"]').hidden=bk;openTab(bk?'queue':'lyrics');}
+    if(bk){LS.key=null;return;}
     if(key!==LS.key){
       LS.key=key;
       if(!it){lyrMsg('Ожидаю трек…');setTxt('lyr-src','');return;}
-      loadOff();loadLyrics(it,key,st.d||it.duration||0);return;
+      loadOff();loadLyrics(it,key,st.d||it.duration||0,LS.re);LS.re=false;return;
     }
     if(!it||!LS.synced||!LS.lines.length)return;
     var t=st.t-LS.off,i=activeIdx(t);
@@ -336,12 +425,56 @@ LISTEN_BODY = r"""
   function setBrowse(on){
     qBrowse=on;var f=$('lpp-cat');
     $('lpp-q').hidden=on;f.hidden=!on;
-    $('lpp-qbrowse').innerHTML=on?'\u21a9 К очереди':'&#128193; Каталоги';
     $('lpp-qhead').textContent=on?'Выберите источник, папку или трек':qHeadTxt;
     if(on&&!f.getAttribute('src'))f.setAttribute('src',f.getAttribute('data-src'));
     if(!on){var q=$('lpp-q'),c=q.querySelector('.qi.cur');if(c)q.scrollTop=Math.max(0,c.offsetTop-q.clientHeight/2+c.offsetHeight/2);}
   }
-  $('lpp-qbrowse').addEventListener('click',function(){setBrowse(!qBrowse);});
+  /* мини-меню «Каталоги»: корень → путь → очередь */
+  var cmenu=null;
+  function menuClose(){if(cmenu){cmenu.remove();cmenu=null;}}
+  function mItem(label,sub,fn){
+    var b=document.createElement('button');b.type='button';b.setAttribute('role','menuitem');
+    b.style.cssText='display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:8px;color:var(--text);font:inherit;padding:8px 12px;cursor:pointer';
+    b.textContent=label;
+    if(sub){var sm=document.createElement('small');sm.textContent=sub;sm.style.cssText='display:block;color:var(--muted)';b.appendChild(sm);}
+    b.onclick=function(){menuClose();fn();};return b;
+  }
+  function note(t){var d=document.createElement('div');d.textContent=t;d.style.cssText='color:var(--muted);font-size:13px;padding:6px 12px';return d;}
+  function catOpen(id){
+    var f=$('lpp-cat');f.setAttribute('src',f.getAttribute('data-src')+'&id='+enc(id));setBrowse(true);
+  }
+  function menuBuild(chain,loading,br){
+    cmenu.innerHTML='';
+    cmenu.appendChild(mItem('\uD83C\uDFE0 Корень каталогов','все источники',function(){catOpen('0');}));
+    chain.forEach(function(n,i){
+      var b=mItem('\uD83D\uDCC1 '+n.title,i===chain.length-1?(br?'вы здесь':'играет отсюда'):'',function(){catOpen(n.id);});
+      b.style.paddingLeft=(12+Math.min(i+1,6)*10)+'px';cmenu.appendChild(b);
+    });
+    if(loading)cmenu.appendChild(note('Строю путь…'));
+    else if(!chain.length&&!br)cmenu.appendChild(note('Папка играющего трека неизвестна'));
+    var sp=document.createElement('div');sp.style.cssText='border-top:1px solid var(--line);margin:4px 8px';cmenu.appendChild(sp);
+    cmenu.appendChild(mItem('\u21A9 К очереди','список треков, который играет сейчас'+(br?'':' \u00b7 вы здесь'),function(){setBrowse(false);}));
+  }
+  $('lpp-qbrowse').addEventListener('click',function(e){
+    e.stopPropagation();
+    if(cmenu){menuClose();return;}
+    var br=qBrowse,q='';
+    if(br){try{q='id='+enc(new URL($('lpp-cat').contentWindow.location.href).searchParams.get('id')||'0');}catch(x){q='id=0';}}
+    else{var l=L(),it=l&&l.state().item;q='track='+enc((it&&it.stream)||'');}
+    var r=this.getBoundingClientRect(),m=document.createElement('div');
+    m.id='lpp-menu';m.setAttribute('role','menu');
+    m.style.cssText='position:fixed;z-index:120;min-width:240px;max-width:min(340px,90vw);overflow:auto;padding:6px;background:var(--card2);border:1px solid var(--line2);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.5)';
+    var up=r.bottom>window.innerHeight*0.55;
+    m.style.right=Math.max(8,window.innerWidth-r.right)+'px';
+    if(up){m.style.bottom=(window.innerHeight-r.top+6)+'px';m.style.maxHeight=(r.top-14)+'px';}
+    else{m.style.top=(r.bottom+6)+'px';m.style.maxHeight=(window.innerHeight-r.bottom-14)+'px';}
+    document.body.appendChild(m);cmenu=m;menuBuild([],true,br);
+    fetch('/api/crumbs?'+q,{cache:'no-store'}).then(function(x){return x.json();})
+      .then(function(j){if(cmenu===m)menuBuild(j.chain||[],false,br);})
+      .catch(function(){if(cmenu===m)menuBuild([],false,br);});
+  });
+  document.addEventListener('click',function(e){if(cmenu&&!cmenu.contains(e.target))menuClose();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')menuClose();});
   /* вкладки «Текст» / «Каталоги» — как на плеере ресивера */
   function openTab(name){
     tabNow=name;
@@ -396,6 +529,7 @@ BAR_HTML = (
     '<button type="button" class="ghost" id="lp-next" title="Следующий">⏭</button>'
     '<button type="button" class="ghost lp-hide-m" id="lp-rep" title="Повтор">🔁</button>'
     '<button type="button" class="ghost" id="lp-list" title="Очередь">≡</button>'
+    '<button type="button" class="ghost" id="lp-dl" title="Скачать трек">⬇</button>'
     '<input type="range" class="lp-vol" id="lp-vol" min="0" max="100" value="100" title="Громкость">'
     '<button type="button" class="ghost" id="lp-close" title="Остановить и закрыть">✕</button>'
     '</div></div><div id="lp-q"></div><audio id="lp-audio" preload="auto"></audio>'
@@ -409,7 +543,7 @@ JS = r"""
   var root=document.documentElement, enc=encodeURIComponent;
   var isTop=(window.top===window);
   function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){return null;}}
-  function mode(){return ls(KEY)==='local'?'local':'rx';}
+  function mode(){return pageRx()?'rx':pageListen()?'local':ls(KEY)==='local'?'local':'rx';}
   function pageRx(){var r=window.PAGE_RX||'';if(!r&&!isTop){try{r=window.top.PAGE_RX||'';}catch(e){}}return r;}
   function pageListen(){var r=!!window.PAGE_LISTEN;if(!r&&!isTop){try{r=!!window.top.PAGE_LISTEN;}catch(e){}}return r;}
   /* открытая вкладка «Воспроизведения» = куда играют кнопки ▶ */
@@ -484,7 +618,7 @@ JS = r"""
     var p; try{p=new URL(f.getAttribute('action')||location.href,location.href).pathname;}catch(x){return;}
     if(!PLAY[p])return;
     e.preventDefault(); e.stopImmediatePropagation();
-    startLocal(p,new URLSearchParams(new FormData(f)).toString());
+    startLocal(p,(p==='/search/play'&&window.dlnaSearchParams?window.dlnaSearchParams(f):new URLSearchParams(new FormData(f))).toString());
   },true);
 
   /* ссылки внутри вкладки «Каталоги» (iframe): переходы по папкам тоже адресуем «своему» ресиверу */
@@ -572,7 +706,8 @@ JS = r"""
     emit();
     if(!it)return;
     setMq($('lp-t'),it.title||'—');
-    $('lp-s').textContent=[it.artist,it.album||S.title].filter(Boolean).join(' · ')+(it.live?'  ·  ● эфир':'');
+    $('lp-s').textContent=[quality(it),it.artist,it.album||S.title].filter(Boolean).join(' · ')+(it.live?'  ·  ● эфир':'');
+    $('lp-dl').style.display=it.live?'none':'';
     var a=$('lp-art'),c=cover(it.cover);
     if(c){a.src=c;a.style.visibility='';}else{a.removeAttribute('src');a.style.visibility='hidden';}
     a.onerror=function(){a.style.visibility='hidden';};
@@ -604,16 +739,56 @@ JS = r"""
     var c=box.querySelector('a.cur'); if(c&&c.scrollIntoView)c.scrollIntoView({block:'nearest'});
   }
   /* перемотать на t, как только браузер узнает длительность (и ещё раз при старте — на случай, если не успел) */
+  var pend=[];
+  function dropSeek(){pend.forEach(function(p){A.removeEventListener(p[0],p[1]);});pend=[];}
   function seekWhenReady(t){
+    dropSeek();
     if(!t)return;
     function go(){try{if(Math.abs(A.currentTime-t)>1.5)A.currentTime=t;}catch(e){}}
     if(A.readyState>=1)go();
-    A.addEventListener('loadedmetadata',function once(){A.removeEventListener('loadedmetadata',once);go();});
-    A.addEventListener('playing',function once2(){A.removeEventListener('playing',once2);go();});
+    ['loadedmetadata','playing'].forEach(function(n){
+      function once(){A.removeEventListener(n,once);go();}
+      pend.push([n,once]);A.addEventListener(n,once);
+    });
+  }
+  /* формат, битрейт, копия с USB */
+  var INFO={};
+  function quality(it){
+    var j=it&&INFO[it.stream];if(!j)return '';
+    var k=j.kbps,est=j.estimated,d=isFinite(A.duration)&&A.duration>0?A.duration:(it.duration||0);
+    if(!k&&j.size&&d>0){k=Math.round(j.size*8/d/1000);est=true;}
+    return [j.usb?'💾 USB':'',j.format,k?(est?'≈ ':'')+k+' кбит/с':''].filter(Boolean).join(' · ');
+  }
+  function loadInfo(){
+    var it=cur();if(!it)return;
+    ofetch('/api/local/info?p='+enc(it.stream),{cache:'no-store'}).then(function(r){return r.json();})
+      .then(function(j){if(j&&j.ok){INFO[it.stream]=j;if(cur()===it)render();}}).catch(function(){});
+  }
+  function download(what,fmtId){
+    var it=cur();if(!it||it.live)return;
+    what=typeof what==='string'?what:'track';fmtId=typeof fmtId==='string'?fmtId:'';
+    if(what==='playlist'){
+      var items=S.q.map(function(x){var k=x.stream.match(/^\/stream\/([a-z_]+)\/(?:a\d+\/)?([^\/?#]+)/);
+        return k&&k[1]!=='file'&&k[1]!=='local'?{site:k[1],id:decodeURIComponent(k[2]),artist:x.artist,title:x.title}:null;}).filter(Boolean);
+      ofetch('/download/tracks',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},
+        body:'name='+enc(S.title||'Плейлист')+'&fmt='+enc(fmtId)+'&items='+enc(JSON.stringify(items))})
+        .then(function(r){return r.json();}).then(function(j){
+          if(j&&j.ok)toast('⬇ Плейлист поставлен в загрузки',items.length+' тр.',false);
+          else toast('Не удалось скачать',(j&&j.error)||'',true);})
+        .catch(function(x){toast('Нет связи с сервером',String(x),true);});
+      return;
+    }
+    var m=it.stream.match(/^\/stream\/(deezer|yandex|kion|zvuk|drivemusic|zaycev|promodj)\/(?:a\d+\/)?([^\/?#]+)/);
+    if(m&&window.rxDownload){window.rxDownload({kind:what,fmt:fmtId,site:m[1],id:decodeURIComponent(m[2]),artist:what==='track'?it.artist:'',
+      title:what==='track'?it.title:(it.album||it.title),album:it.album});return;}
+    var name=(it.artist?it.artist+' - ':'')+(it.title||'track'),ext=it.stream.match(/\.(flac|mp3|m4a|ogg|opus|wav|dsf|dff|ape|aac)$/i);
+    var a=document.createElement('a');a.href='/api/local/stream?p='+enc(it.stream);a.download=name+(ext&&!name.toLowerCase().endsWith(ext[0].toLowerCase())?ext[0]:'');
+    a.setAttribute('data-nonav','1');document.body.appendChild(a);a.click();a.remove();
   }
   function playAt(ix,t,autoplay){
     if(ix<0||ix>=S.q.length)return;
     S.i=ix; var it=cur();
+    dropSeek();
     A.src='/api/local/stream?p='+enc(it.stream);
     if(!it.live)seekWhenReady(t);
     render(); save();
@@ -651,7 +826,7 @@ JS = r"""
 
   A.addEventListener('play',function(){if(R){var keep=R.t;R=null;off();seekWhenReady(keep);}render();save();});
   A.addEventListener('pause',function(){render();save();});
-  A.addEventListener('playing',function(){errs=0;});
+  A.addEventListener('playing',function(){errs=0;loadInfo();setTimeout(loadInfo,2500);});
   A.addEventListener('ended',function(){if(S.rep==='one'){A.currentTime=0;A.play();}else next();});
   A.addEventListener('error',function(){
     if(!A.getAttribute('src'))return;
@@ -672,6 +847,7 @@ JS = r"""
   $('lp-vol').addEventListener('input',function(){A.volume=this.value/100;ls('dlna-lp-vol',String(A.volume));});
   $('lp-play').onclick=toggle; $('lp-next').onclick=next; $('lp-prev').onclick=prev;
   $('lp-close').onclick=function(){stop(false);};
+  $('lp-dl').onclick=function(){download();};
   $('lp-shuf').onclick=function(){S.shuf=!S.shuf;render();save();};
   $('lp-rep').onclick=function(){S.rep=S.rep==='off'?'all':(S.rep==='all'?'one':'off');render();save();};
   $('lp-list').onclick=function(){$('lp-q').classList.toggle('open');renderQ();};
@@ -692,14 +868,60 @@ JS = r"""
     /* для вкладки «Этот браузер» (/listen) */
     state:function(){var it=cur();var d=isFinite(A.duration)?A.duration:((it&&it.duration)||0);
       return {item:it,paused:A.paused,t:A.currentTime||0,d:d,q:S.q,i:S.i,title:S.title,shuf:S.shuf,rep:S.rep,vol:A.volume,
+        formats:(it&&INFO[it.stream]&&INFO[it.stream].formats)||[],
+        quality:quality(it),usb:(it&&INFO[it.stream]&&INFO[it.stream].usb)||'',
         cover:it?cover(it.cover):'',sig:S.q.length+':'+S.i+':'+((S.q[0]&&S.q[0].stream)||'')};},
-    toggle:function(){userMove();toggle();}, next:next, prev:prev,
+    toggle:function(){userMove();toggle();}, next:next, prev:prev, download:download,
     playAt:function(ix){userMove();playAt(ix,0,true);},
     seekFrac:function(f){var d=isFinite(A.duration)?A.duration:0;if(d>0)A.currentTime=f*d;},
     vol:function(v){A.volume=Math.max(0,Math.min(1,v));$('lp-vol').value=Math.round(A.volume*100);ls('dlna-lp-vol',String(A.volume));emit();},
     shuf:function(){S.shuf=!S.shuf;render();save();},
     rep:function(){S.rep=S.rep==='off'?'all':(S.rep==='all'?'one':'off');render();save();}
   };
+
+  /* Пока музыка играет, другие вкладки открываются в рамке над этой страницей: <audio> не перезагружается */
+  var NAV=null, wasListen=false;
+  function playing(){return !!cur()&&!A.paused;}
+  function fitNav(){
+    if(!NAV)return;
+    var bar=$('lp-bar'),h=bar.getBoundingClientRect().height;
+    try{var w=NAV.contentWindow,d=w.document;if(!d||!d.head)return;
+      var ph=parseFloat(w.getComputedStyle(d.documentElement).getPropertyValue('--player'))||0;
+      var pl=d.querySelector('.player');if(!pl||!pl.getBoundingClientRect().height)ph=0;
+      bar.style.bottom=ph+'px';
+      var s=d.getElementById('lp-room');if(!s){s=d.createElement('style');s.id='lp-room';d.head.appendChild(s);}
+      s.textContent='main{padding-bottom:'+(ph+h+20)+'px !important}.rx-toasts{bottom:'+(ph+h+12)+'px !important}'+
+        '@media(max-width:900px){aside{padding-bottom:'+(ph+h+14)+'px !important}}';
+    }catch(e){}
+  }
+  function openNav(){
+    if(NAV)return NAV;
+    wasListen=root.classList.contains('lp-page');root.classList.remove('lp-page');
+    NAV=document.createElement('iframe');NAV.name='lp-nav';
+    NAV.style.cssText='position:fixed;left:0;top:0;width:100%;height:100%;border:0;z-index:50;background:var(--bg)';
+    NAV.addEventListener('load',function(){
+      try{var w=NAV.contentWindow;if(w.location.href==='about:blank')return;
+        history.replaceState({lp:1},'',w.location.pathname+w.location.search);document.title=w.document.title;}catch(e){}
+      fitNav();setTimeout(fitNav,500);
+    });
+    history.pushState({lp:1},'',location.href);
+    document.body.appendChild(NAV);document.body.style.overflow='hidden';fitNav();
+    return NAV;
+  }
+  function closeNav(){if(!NAV)return;NAV.remove();NAV=null;$('lp-bar').style.bottom='';document.body.style.overflow='';if(wasListen)root.classList.add('lp-page');}
+  window.addEventListener('resize',fitNav);
+  window.addEventListener('popstate',function(e){if(NAV&&!(e.state&&e.state.lp))closeNav();});
+  document.addEventListener('click',function(e){
+    if(e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.shiftKey||!(NAV||playing()))return;
+    var a=e.target.closest&&e.target.closest('a[href]');
+    if(!a||a.hasAttribute('download')||a.hasAttribute('data-nonav')||a.target==='_blank')return;
+    var u=new URL(a.href,location.href);
+    if(u.origin!==location.origin||/^\/(api|download|stream)\//.test(u.pathname)||a.getAttribute('href').charAt(0)==='#')return;
+    e.preventDefault();openNav().src=u.pathname+u.search+u.hash;
+  });
+  window.addEventListener('submit',function(e){
+    if(!e.defaultPrevented&&playing()&&!NAV){openNav();e.target.target='lp-nav';}
+  });
 
   /* продолжить после перехода на другую страницу панели */
   try{

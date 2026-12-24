@@ -327,7 +327,7 @@ class _Hub:
         d["pos_age"] = max(0.0, now - pos_t) if (d.get("playing") is True and d.get("pos") is not None) else 0.0
         try:
             # русские названия — до сверки обложки/года по названию (иначе «Kino» ≠ «Кино» и обложка сервера терялась)
-            d = W._enrich_now_year(W._enrich_now_cover(W._untranslit(W._apply_input_state(d))))
+            d = W._enrich_now_year(W._enrich_now_cover(W._dedupe_title(W._untranslit(W._apply_input_state(d)))))
         except Exception:   # noqa: BLE001
             log.debug("appapi: enrich", exc_info=True)
         vmax = 100
@@ -393,6 +393,7 @@ class _Hub:
             "cover": d.get("cover") or "",
             "quality": d.get("quality") or "",
             "source": d.get("source") or "",
+            "book": _is_book(str(d.get("host") or "")),
             "input": d.get("input") or "",
             "other_input": bool(d.get("other_input")),
             "playing": d.get("playing"),
@@ -511,6 +512,233 @@ _HUBS_LOCK = threading.Lock()
 _HOOKS_ON = False
 
 
+def _players():
+    """Only devices discovered by this server, never a user-supplied SOAP URL."""
+    from . import renderer_control as rc
+    from urllib.parse import urlsplit
+    rc.start_background_scan()
+    with rc._LOCK:
+        devices = list(rc._RENDERERS.values())
+    result = {}
+    for d in devices:
+        ip = d.get("ip", "")
+        try:
+            if not ip or time.time()-d["last_seen"] > 180:
+                continue
+            if not d.get("supports") and "wiim" not in " ".join(str(d.get(k,"")) for k in ("name","model","manufacturer")).lower():
+                continue
+            url = urlsplit(d["avt_url"])
+            if url.scheme in ("http", "https") and url.hostname == ip:
+                result["dlna-" + ip] = d
+        except (KeyError, ValueError):
+            continue
+    from . import wiim
+    return wiim.devices(result, _W()._cfg().get("remote_control") or {})
+
+
+class _PlayerHub(_Hub):
+    def __init__(self, brand):
+        super().__init__(brand)
+        self.guard = threading.RLock()
+        self.items, self.index, self.caption = [], -1, ""
+        self.status = {}
+        self.auto = False
+        self.last_playing = False
+
+    def _refresh_base(self):
+        pass
+
+    def _compose(self):
+        with self.guard:
+            d = _players().get(self.brand) or {}
+            item = self.items[self.index] if self.index >= 0 else {}
+            if d.get("wiim"):
+                from .wiim import metadata
+                item = dict(item, **metadata(item,self.status))
+            state = self.status.get("state")
+            out = self._public(dict(item, online=bool(d) and self.status.get("reachable",True), power=None, host=d.get("ip"),
+                model=d.get("name"), source=self.status.get("source") or "DLNA", playing=state=="PLAYING",
+                pos=self.status.get("pos"), dur=self.status.get("dur") or item.get("duration"),
+                stream=bool(item.get("live")), volume=self.status.get("volume"),
+                mute=self.status.get("mute")), 100)
+            out.update(brand=self.brand, caps=dict(self._caps("dlna", None),
+                       seek=not item.get("live"), sleep=False, modes=False))
+            return out
+
+    def _loop(self):
+        from . import renderer_control as rc
+        while True:
+            self._wake.wait(2.5)
+            self._wake.clear()
+            if not self.has_subs() and not self.auto:
+                continue
+            try:
+                d = _players().get(self.brand)
+                with self.guard:
+                    old = self.items, self.index, self.status
+                from . import wiim
+                info = wiim.status(d["ip"]) if d and d.get("wiim") else None
+                if not info and d and d.get("avt_url"):
+                    info = rc.position_info(d["ip"])
+                if d and d.get("manual") and not info:
+                    info = {"reachable":False,"state":""}
+                elif info:
+                    info = dict(info,reachable=True)
+                with self.guard:
+                    if old[0] is not self.items or old[1] != self.index or old[2] is not self.status:
+                        continue
+                    if not d or (info and info.get("reachable") is False):
+                        self.auto = False
+                    if info:
+                        if d.get("wiim") and info.get("source") in ("Bluetooth","Line In","AirPlay","Spotify","Optical","HDMI","USB"):
+                            self.auto = self.last_playing = False
+                            self.items,self.index,self.caption = [],-1,""
+                        state = info.get("state")
+                        was = self.status
+                        self.status = dict(was, **info)
+                        if state == "STOPPED" and self.auto and self.last_playing:
+                            self.auto = self.last_playing = False
+                            if self.index+1 < len(self.items) and (not was.get("dur") or
+                                    (was.get("pos") or 0) >= was["dur"]-6):
+                                self._start_at(d, self.items, self.index+1, self.caption)
+                        elif state:
+                            self.last_playing = state == "PLAYING"
+                    self._push_if_changed()
+            except Exception:
+                log.debug("DLNA player poll", exc_info=True)
+
+    def queue_data(self):
+        with self.guard:
+            from .wiim_queue import locked,LOCKED
+            if locked(self):
+                return dict(ok=False,error=LOCKED,reason=LOCKED,locked=True,items=[],total=0,index=-1)
+            return dict(ok=True, title=self.caption, index=self.index,total=len(self.items),
+                items=[dict(it, key=str(i), playable=True, current=i==self.index)
+                       for i,it in enumerate(self.items)])
+
+    def _start_at(self, d, items, idx, title):
+        from . import renderer_control as rc
+        from xml.sax.saxutils import escape
+        from urllib.parse import quote
+        if not 0 <= idx < len(items):
+            return {"ok":False,"error":"Нет трека в очереди"}
+        item = items[idx]
+        path = item.get("stream","")
+        if not path.startswith("/stream/") or any(ch in path for ch in "\r\n"):
+            return {"ok":False,"error":"Неверный адрес потока"}
+        w = _W()
+        cfg = w._cfg().get("server") or {}
+        ip = w._STATE.get("announce_ip") or cfg.get("announce_ip")
+        if not ip:
+            return {"ok":False,"error":"Нет LAN-адреса сервера"}
+        url = f"http://{ip}:{int(cfg.get('port') or 8200)}" + quote(path, safe="/%?=&:,+-._~")
+        body = ("<InstanceID>0</InstanceID><CurrentURI>" + escape(url) +
+                "</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+        if d.get("manual"):
+            from . import wiim
+            ok=wiim.play_url(d["ip"],url)
+        else:
+            ok, _ = rc._soap(d["avt_url"],"AVTransport","SetAVTransportURI",body)
+        if not ok and d.get("wiim") and not d.get("manual"):
+            from . import wiim
+            ok=wiim.play_url(d["ip"],url)
+            d=dict(d,manual=True)
+        if not ok:
+            return {"ok":False,"error":"Плеер отклонил адрес потока"}
+        self.items, self.index, self.caption = items, idx, title
+        self.status = dict(self.status,state="STOPPED",pos=0,dur=item.get("duration"))
+        if d.get("wiim"):
+            for field in ("artist","title","album","art","wave"):
+                self.status.pop(field,None)
+            from . import wiim
+            wiim._cache.pop(d["ip"],None)
+        self.auto = self.last_playing = False
+        if d.get("manual"):
+            self.auto = not item.get("live")
+            self.status["state"]="PLAYING"
+            self._wake.set()
+            return {"ok":True}
+        return self._command(d, "play", "")
+
+    def _command(self,d,cmd,arg):
+        from . import renderer_control as rc
+        if cmd in ("repeat","shuffle","clear_queue","queue","insert_next","remove_queue"):
+            from .wiim_queue import locked,LOCKED
+            if locked(self):return dict(ok=False,error=LOCKED)
+        if cmd in ("prev","next") and self.items:
+            return self._start_at(d,self.items,self.index+(1 if cmd=="next" else -1),self.caption)
+        if d.get("wiim"):
+            from . import wiim
+            if wiim.send(d["ip"],cmd,arg):
+                if cmd in ("input","preset"):
+                    self.items,self.index,self.caption = [],-1,""
+                    self.auto = self.last_playing = False
+                if cmd in ("play","pause","stop"):
+                    self.status["state"]={"play":"PLAYING","pause":"PAUSED_PLAYBACK","stop":"STOPPED"}[cmd]
+                    self.auto = bool(self.items and cmd=="play" and not self.items[self.index].get("live"))
+                    self.last_playing = False
+                self.status=dict(self.status)
+                self._wake.set()
+                return {"ok":True}
+            if not d.get("avt_url"):
+                return {"ok":False,"error":"Команда WiiM недоступна"}
+        if cmd in ("pause","play","stop","next","prev"):
+            ok,_ = rc.control(d["ip"], cmd)
+            if ok:
+                self.auto = bool(self.items and cmd=="play" and not self.items[self.index].get("live"))
+                self.last_playing = False
+                self.status = dict(self.status,state={"pause":"PAUSED_PLAYBACK","play":"PLAYING"}.get(cmd,"STOPPED"))
+        elif cmd=="seek":
+            ok,_=rc.seek(d["ip"],max(0,int(arg)))
+            if ok:
+                self.status=dict(self.status,pos=int(arg))
+        elif cmd in ("vol_up","vol_down","vol_set","mute_toggle") and d.get("rc_url"):
+            from urllib.parse import urlsplit
+            if urlsplit(d["rc_url"]).hostname != d["ip"]:
+                return {"ok":False,"error":"Другой адрес регулятора"}
+            mute = cmd=="mute_toggle"
+            field = "Mute" if mute else "Volume"
+            base = "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+            def call(action, extra=""):
+                return rc._soap(d["rc_url"],"RenderingControl",action+field,base+extra)
+            if cmd=="vol_set":
+                value=int(arg)
+            else:
+                ok,xml=call("Get")
+                raw=rc._tag(xml,"Current"+field)
+                if not ok or not raw:
+                    return {"ok":False,"error":"Плеер не сообщил громкость"}
+                value=int(raw.lower() in ("0","false")) if mute else int(raw)+(1 if cmd=="vol_up" else -1)
+            value=max(0,min(100,value))
+            ok,_=call("Set",f"<Desired{field}>{value}</Desired{field}>")
+            if ok:
+                self.status=dict(self.status,**{field.lower(): bool(value) if mute else value})
+        else:
+            return {"ok":False,"error":"Команда недоступна на DLNA-плеере"}
+        self._wake.set()
+        return {"ok":bool(ok),"error":"" if ok else "Плеер отклонил команду"}
+
+    def action(self,ep,body):
+        from . import local_play
+        try:
+            with self.guard:
+                d = _players().get(self.brand)
+                if not d:
+                    return {"ok":False,"error":"DLNA-плеер недоступен"}
+                if ep=="cmd":
+                    return self._command(d,body.get("cmd"),body.get("arg"))
+                if body.get("kind")=="queue":
+                    from .wiim_queue import locked,LOCKED
+                    if locked(self):return dict(ok=False,error=LOCKED)
+                    return self._start_at(d,self.items,int(body["key"]),self.caption)
+                q=local_play.resolve(body)
+                if not q.get("ok"):
+                    return q
+                return self._start_at(d,q["items"],q["index"],q.get("title",""))
+        except (KeyError,ValueError,TypeError):
+            return {"ok":False,"error":"Неверный параметр DLNA"}
+
+
 def hub_for(brand: Optional[str]) -> "_Hub":
     """Хаб конкретной марки (вкладка ресивера в приложении); без марки — общий, как раньше."""
     if not brand:
@@ -518,7 +746,7 @@ def hub_for(brand: Optional[str]) -> "_Hub":
     with _HUBS_LOCK:
         hb = _HUBS.get(brand)
         if hb is None:
-            hb = _HUBS[brand] = _Hub(brand)
+            hb = _HUBS[brand] = _PlayerHub(brand) if brand.startswith("dlna-") else _Hub(brand)
     hb.start()
     return hb
 
@@ -576,6 +804,10 @@ def _receivers() -> list:
                         "online": online, "settings": "/" + b})
         except Exception:   # noqa: BLE001
             log.debug("appapi: receivers %s", b, exc_info=True)
+    hosts = {r["host"] for r in out if r["online"]}
+    for key, d in sorted(_players().items()):
+        if d["ip"] not in hosts:
+            out.append(dict(id=key, name="WiiM" if d.get("wiim") else "DLNA", model=d["name"], host=d["ip"], online=True))
     return out
 
 
@@ -584,6 +816,8 @@ def _req_brand(qs: dict, body: Optional[dict] = None) -> Optional[str]:
     W = _W()
     rx = str((qs.get("rx") or [""])[0] or (body or {}).get("rx") or "").strip().lower()
     try:
+        if rx.startswith("dlna-"):
+            return rx
         if rx in W._BRANDS and W._brand_on(rx):
             return rx
     except Exception:   # noqa: BLE001
@@ -783,7 +1017,9 @@ def _play(body: dict) -> dict:
         if body.get("list_artist_id"):             # ▶ на треке со страницы исполнителя — дальше играет его список
             form["list_artist_id"] = str(body.get("list_artist_id"))
             form["list_artist_title"] = str(body.get("list_artist_title") or "")
-        if form["site"] == "files":
+        if body.get("search_tracks") and stype=="track" and not form.get("list_artist_id"):
+            form["search_tracks"]=body["search_tracks"]
+        if form["site"] == "files" and not form.get("search_tracks"):
             return W._files_play(form["track_id"])
         return W._search_play(form)
     return {"ok": False, "error": "неизвестный вид запуска"}
@@ -803,6 +1039,83 @@ def _site_cover(site: str, tid: str) -> str:
     return ""
 
 
+# ---------- картинки поиска: ссылка площадки, а не открылась — Deezer → Яндекс → Звук ----------
+
+_ART_HOSTS = ("dzcdn.net", "deezer.com", "yandex.net", "zvuk.com", "zaycev.net", "promodj.com", "kion.ru", "mts.ru")
+
+
+def _art(kind: str, name: str, artist: str = "", own: str = "") -> str:
+    """Путь обложки для приложения (его разбирает _cover_proxy)."""
+    from urllib.parse import quote
+
+    def enc(v: str) -> str:          # точки тоже кодируем: «..» в пути запрещены
+        return quote(v or "", safe="").replace(".", "%2E")
+    return f"/cover/art?kind={kind}&name={enc(name[:80])}&artist={enc(artist[:80])}&u={enc(own[:400])}"
+
+
+def _fetch_image(url: str):
+    """(байты, mime) или None."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = r.read(8 * 1024 * 1024)
+            mime = r.headers.get("Content-Type") or "image/jpeg"
+    except Exception as e:   # noqa: BLE001
+        log.debug("app art %s: %s", url, e)
+        return None
+    return (data, mime) if data and mime.startswith("image/") else None
+
+
+def _art_proxy(h, p: str) -> None:
+    from urllib.parse import parse_qs, quote, urlsplit
+    from . import search_art
+    W = _W()
+    q = parse_qs(p.partition("?")[2])
+
+    def one(k: str) -> str:
+        return (q.get(k) or [""])[0]
+    own, got = one("u"), None
+    if own.startswith("/cover/") and not own.startswith("/cover/art") and ".." not in own:
+        try:
+            port = int(W._STATE.get("dlna_port") or (W._cfg().get("server") or {}).get("port") or 8200)
+        except (TypeError, ValueError):
+            port = 8200
+        got = _fetch_image(f"http://{W._STATE.get('dlna_host') or '127.0.0.1'}:{port}{quote(own, safe='/%')}")
+    elif own.startswith("https://"):             # только сайты площадок: адрес приходит от клиента
+        host = urlsplit(own).hostname or ""
+        if any(host == d or host.endswith("." + d) for d in _ART_HOSTS):
+            got = _fetch_image(own)
+    if got is None:
+        url = search_art.resolve(one("kind"), one("name"), one("artist"),
+                                 clients=(W._STATE.get("yandex"), W._STATE.get("zvuk")))
+        got = _fetch_image(url) if url else None
+    if got is None:
+        h._send_json({"ok": False, "error": "нет обложки"}, 404)
+        return
+    data, mime = got
+    h.send_response(200)
+    h.send_header("Content-Type", mime)
+    h.send_header("Content-Length", str(len(data)))
+    h.send_header("Cache-Control", "public, max-age=86400")
+    h.send_header("Connection", "close")
+    h.end_headers()
+    try:
+        h.wfile.write(data)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        pass
+    h.close_connection = True
+
+
+def _is_book(host: str) -> bool:
+    """Ресивер сейчас играет аудиокнигу (текст песни ей не нужен)."""
+    try:
+        from .server import get_active_clients
+        return any(c.get("ip") == host and c.get("service") == "akniga" for c in get_active_clients())
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def _track_json(site: str, tr) -> dict:
     tid = str(getattr(tr, "id", "") or "")
     return {
@@ -813,7 +1126,8 @@ def _track_json(site: str, tr) -> dict:
         "album_id": str(getattr(tr, "release_id", "") or getattr(tr, "album_id", "") or ""),
         "duration": int(getattr(tr, "duration", 0) or 0),
         "page_url": getattr(tr, "page_url", "") or "",
-        "cover": _site_cover(site, tid),
+        "cover": _art("track", (getattr(tr, "title", "") or "").strip(), (getattr(tr, "artist", "") or "").strip(),
+                      _site_cover(site, tid)),
     }
 
 
@@ -842,6 +1156,7 @@ def _site_tracks(cl, site: str, q: str, page: int) -> Tuple[list, bool]:
 
 def _site_cards(cl, site: str, q: str) -> Tuple[list, list]:
     """Карточки исполнителей и альбомов (как в веб-поиске) — только для первой страницы."""
+    from . import search_art
     artists: list = []
     albums: list = []
     if hasattr(cl, "search_artists") and site in ("deezer", "yandex", "kion", "zvuk", "drivemusic", "zaycev"):
@@ -852,7 +1167,8 @@ def _site_cards(cl, site: str, q: str) -> Tuple[list, list]:
                     continue
                 nb = a.get("nb_album") or 0
                 artists.append({"id": aid, "title": (a.get("name") or "").strip() or aid,
-                                "subtitle": f"альбомов: {nb}" if nb else "", "cover": a.get("picture") or ""})
+                                "subtitle": f"альбомов: {nb}" if nb else "", "cover": _art("artist", (a.get("name") or "").strip(), "",
+                                              search_art.direct_url(a, "artist"))})
         except Exception as e:   # noqa: BLE001
             log.warning("app search artists %s: %s", site, e)
     if hasattr(cl, "search_albums") and site in ("deezer", "yandex", "kion", "zvuk"):
@@ -863,7 +1179,8 @@ def _site_cards(cl, site: str, q: str) -> Tuple[list, list]:
                     continue
                 sub = " · ".join(x for x in (str(al.get("artist") or ""), str(al.get("year") or "")[:4]) if x)
                 albums.append({"id": aid, "title": al.get("title") or "—", "subtitle": sub,
-                               "cover": al.get("cover") or ""})
+                               "cover": _art("album", al.get("title") or "", str(al.get("artist") or ""),
+                                             search_art.direct_url(al, "album"))})
         except Exception as e:   # noqa: BLE001
             log.warning("app search albums %s: %s", site, e)
     return artists, albums
@@ -906,6 +1223,10 @@ def _search(site: str, q: str, page: int = 1, cards: bool = True) -> dict:
     except Exception as e:   # noqa: BLE001
         log.warning("app search %s: %s", site, e)
         return {"ok": False, "error": f"ошибка поиска: {e}"}
+    if site == "zvuk" and not items:
+        pause = getattr(cl, "pause_message", "")
+        if pause:
+            return {"ok": False, "error": pause}
     artists, albums = _site_cards(cl, site, q) if (page == 1 and cards) else ([], [])
     return {"ok": True, "site": site, "page": page, "has_more": bool(more),
             "tracks": [_track_json(site, t) for t in items if getattr(t, "id", "")],
@@ -922,8 +1243,9 @@ def _open(site: str, kind: str, ident: str, tab: str, page: int, alb: str) -> di
         return {"ok": False, "error": r.get("error") or "не удалось загрузить"}
     r["site"], r["id"] = site, ident
     r["tracks"] = [_track_json(site, t) for t in r.get("tracks") or []]
+    who = next((t["artist"] for t in r["tracks"] if t.get("artist")), "")
     r["albums"] = [{"id": a.get("id") or "", "title": a.get("title") or "—", "year": a.get("year") or "",
-                    "nb": a.get("nb") or 0, "single": bool(a.get("single")), "cover": a.get("cover") or ""}
+                    "nb": a.get("nb") or 0, "single": bool(a.get("single")), "cover": _art("album", a.get("title") or "", who, a.get("cover") or "")}
                    for a in r.get("albums") or []]
     return r
 
@@ -940,6 +1262,9 @@ def _cover_proxy(h, qs: dict) -> None:
     p = (qs.get("p") or [""])[0]
     if not p.startswith("/cover/") or ".." in p or len(p) > 1500:
         h._send_json({"ok": False, "error": "не обложка"}, 404)
+        return
+    if p.startswith("/cover/art?"):
+        _art_proxy(h, p)
         return
     try:
         port = int(((W._cfg().get("server") or {}).get("port")) or 8200)
@@ -1153,7 +1478,7 @@ def _lyrics(qs: dict) -> dict:
     except ValueError:
         dur = 0.0
     from . import lyrics as _lyr
-    return _lyr.get_lyrics(q("artist"), q("title"), q("album"), dur)
+    return _lyr.get_lyrics(q("artist"), q("title"), q("album"), dur, refresh=q("refresh") == "1")
 
 
 def _browse(oid: str, start: int, local: bool = False) -> dict:
@@ -1200,6 +1525,13 @@ def _browse(oid: str, start: int, local: bool = False) -> dict:
         for i, (_k, cid, _pid, title, _res) in enumerate(rows):
             if cid:
                 W._BROWSE_TREE[cid] = (oid, title, start + i)
+    if oid.startswith("zvuk:") and not rows:
+        msg = getattr(W._STATE.get("zvuk"), "pause_message", "")
+        if msg:
+            return {"ok": False, "error": msg}
+    if oid.startswith("akniga:book:") and not start and not any(
+            row[0] != "container" and not row[1].startswith("savecur:") for row in rows):
+        return {"ok": False, "error": W._AK_UNAVAILABLE}
     trail, known = W._browse_trail(oid)
     folders, tracks = [], []
     for i, (kind, cid, _pid, title, res) in enumerate(rows):
@@ -1338,7 +1670,7 @@ def _cmd(body: dict, hb: Optional["_Hub"] = None) -> dict:
         return {"ok": False, "error": "удалённое управление выключено"}
     if cmd == "listen" and W._rx_brand() != "onkyo":
         cmd = "sound_program"            # Yamaha / Denon / Pioneer называют это иначе
-    res = W._rx().manager.cmd(cmd, arg)
+    res = W._receiver_command(W._rx().manager, cmd, arg)
     if not isinstance(res, dict):
         res = {"ok": bool(res)}
     (hb or hub).after_command(cmd, arg, bool(res.get("ok")))
@@ -1476,6 +1808,12 @@ def handle(h, method: str, path: str, qs: dict, raw: str = "") -> bool:
             _W()._REQ.brand = brand
         except Exception:   # noqa: BLE001
             pass
+        if brand and brand.startswith("dlna-") and (
+                not _authorized(h, qs) or brand not in _players()):
+            if ep not in ("info","events","receivers"):
+                h._send_json({"ok": False, "error":"DLNA-плеер недоступен"}, 403)
+                return True
+            brand = None
         hb = hub_for(brand)
         if ep == "info":
             if _authorized(h, qs):
@@ -1502,9 +1840,13 @@ def handle(h, method: str, path: str, qs: dict, raw: str = "") -> bool:
             elif ep == "collection":
                 h._send_json(_collection(q1("kind"), q1("id")))
             elif ep == "queue":
-                h._send_json(_queue())
+                h._send_json(hb.queue_data() if isinstance(hb, _PlayerHub) else _queue())
             elif ep == "search":
                 h._send_json(_search(q1("site"), q1("q"), q1("page") or 1, q1("cards") != "0"))
+            elif ep == "track_album":
+                site, tid = q1("site").lower(), q1("id")
+                meta = _W()._dl_mgr()._meta_track(site, tid) if tid and site in ("deezer", "kion", "yandex", "zvuk") else {}
+                h._send_json({"ok": bool(meta.get("album_id")), "album_id": meta.get("album_id") or ""})
             elif ep == "open":
                 h._send_json(_open(q1("site"), q1("kind"), q1("id"), q1("tab"), q1("page") or 1, q1("alb")))
             elif ep == "cover":
@@ -1523,7 +1865,7 @@ def handle(h, method: str, path: str, qs: dict, raw: str = "") -> bool:
                     st = int(q1("start") or 0)
                 except ValueError:
                     st = 0
-                h._send_json(_browse(q1("id"), st, q1("local") == "1"))
+                h._send_json(_browse(q1("id"), st, isinstance(hb, _PlayerHub) or q1("local") == "1"))
             elif ep == "radio_now":
                 h._send_json(_radio_now())
             elif ep == "radio_vt":
@@ -1539,7 +1881,12 @@ def handle(h, method: str, path: str, qs: dict, raw: str = "") -> bool:
             return True
         if method == "POST":
             body = _body_dict(raw)
-            if ep == "cmd":
+            if isinstance(hb, _PlayerHub) and ep in ("cmd","play","queue_save"):
+                if ep == "queue_save":
+                    h._send_json({"ok":False,"error":"Сохранение очереди DLNA не поддерживается"})
+                else:
+                    h._send_json(hb.action(ep,body))
+            elif ep == "cmd":
                 h._send_json(_cmd(body, hb))
             elif ep == "play":
                 h._send_json(_play(body))

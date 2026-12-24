@@ -17,11 +17,13 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
+from . import lyrics_sources
+
 log = logging.getLogger(__name__)
 
 API = "https://lrclib.net/api"
 UA = "dlna-emu (karaoke lyrics; +https://lrclib.net)"   # LRCLIB просит узнаваемый User-Agent
-HTTP_TIMEOUT = 6.0
+HTTP_TIMEOUT = (6.0, 20.0)     # соединение, ответ: LRCLIB бывает очень медленным
 DUR_TOLERANCE = 3.0          # допустимая разница длительности, с
 MAX_CACHE = 150
 
@@ -122,8 +124,17 @@ def parse_lrc(text: str) -> List[List]:
 
 def _get_json(path: str, params: dict):
     """GET → (status, json|None). Сетевые ошибки пробрасываются."""
-    r = requests.get(f"{API}/{path}", params=params, timeout=HTTP_TIMEOUT,
-                     headers={"User-Agent": UA, "Accept": "application/json"})
+    for attempt in (1, 2):
+        try:
+            r = requests.get(f"{API}/{path}", params=params, timeout=HTTP_TIMEOUT,
+                             headers={"User-Agent": UA, "Accept": "application/json"})
+        except requests.RequestException as e:
+            log.warning("lyrics: LRCLIB %s, попытка %d: %s", path, attempt, e)
+            if attempt == 2:
+                raise
+            continue
+        if r.status_code < 500 or attempt == 2:
+            break
     if r.status_code != 200:
         return r.status_code, None
     try:
@@ -178,6 +189,8 @@ def _lookup(artist: str, title: str, album: str, dur: int) -> Optional[dict]:
     t_clean = clean_title(title) or title
     a_main = primary_artist(artist) or artist
     tried = 0
+    error = None          # сбой одного запроса не отменяет остальные
+    plain = None          # найден только простой текст — держим про запас, ищем с таймкодами
 
     def get(a: str, t: str, alb: str) -> Optional[dict]:
         nonlocal tried
@@ -187,10 +200,20 @@ def _lookup(artist: str, title: str, album: str, dur: int) -> Optional[dict]:
             params["album_name"] = alb
         if dur:
             params["duration"] = dur
-        st, js = _get_json("get", params)
+        nonlocal error
+        if error is not None:
+            return None
+        try:
+            st, js = _get_json("get", params)
+        except requests.RequestException as e:
+            error = e
+            return None
         if st == 200 and isinstance(js, dict) and _dur_ok(js, dur) and (
                 js.get("syncedLyrics") or js.get("plainLyrics") or js.get("instrumental")):
-            return js
+            if js.get("syncedLyrics") or js.get("instrumental"):
+                return js
+            nonlocal plain
+            plain = plain or js
         return None
 
     # 1) точное совпадение (артист, название, альбом, длительность)
@@ -209,11 +232,21 @@ def _lookup(artist: str, title: str, album: str, dur: int) -> Optional[dict]:
         queries.append(q)
         queries.append({"q": f"{a_main} {t_clean}".strip()})
     for q in queries:
-        st, js = _get_json("search", q)
+        try:
+            st, js = _get_json("search", q)
+        except requests.RequestException as e:
+            error = e
+            continue
         if st == 200 and isinstance(js, list):
             rec = _pick(js, t_clean, a_main, album, dur)
             if rec is not None:
-                return rec
+                if rec.get("syncedLyrics") or rec.get("instrumental"):
+                    return rec
+                plain = plain or rec
+    if plain is not None:
+        return plain
+    if error is not None:
+        raise error
     return None
 
 
@@ -256,46 +289,71 @@ def _cache_put(key: str, val: dict, ttl: float) -> None:
             _cache.popitem(last=False)
 
 
-def get_lyrics(artist: str, title: str, album: str = "", duration: float = 0) -> dict:
+def get_lyrics(artist: str, title: str, album: str = "", duration: float = 0, refresh: bool = False) -> dict:
     """Текст трека: {"ok", "found", "synced": [[t, строка], ...] | None, "plain", "source", ...}."""
     artist, title, album = (artist or "").strip(), (title or "").strip(), (album or "").strip()
     try:
         dur = int(round(float(duration or 0)))
     except (TypeError, ValueError):
         dur = 0
+    # «KoЯn» → «Korn»: одиночные декоративные буквы мешают поиску
+    if re.search(r"[A-Za-z]", artist):
+        artist = re.sub(r"(?<=[A-Za-z])Я|Я(?=[A-Za-z])", "r", artist)
+    # в title иногда приходит «Группа — Трек»
+    if artist:
+        m = re.match(r"(.+?)\s+[—–-]\s+(.+)$", title)
+        if m and _norm(m.group(1).replace("Я", "r")) == _norm(artist):
+            title = m.group(2)
     if not title:
         return {"ok": True, "found": False, "reason": "нет названия"}
     key = f"{_norm(artist)}|{_norm(clean_title(title))}|{dur // 2}"
-    hit = _cache_get(key)
-    if hit is not None:
-        return hit
+    old = _cache_get(key)
+    if old is not None and not refresh:
+        return old
     # один и тот же трек одновременно не ищем дважды
     with _inflight_lock:
         lk = _inflight.setdefault(key, threading.Lock())
     with lk:
         hit = _cache_get(key)
-        if hit is not None:
+        if hit is not None and not refresh:
             return hit
         try:
-            rec = _lookup(artist, title, album, dur)
-        except requests.RequestException as e:
-            log.warning("lyrics: LRCLIB недоступен: %s", e)
-            res = {"ok": False, "error": "LRCLIB недоступен"}
-            _cache_put(key, res, TTL_ERR)
-            return res
+            res = _search(artist, title, album, dur)
         except Exception:   # noqa: BLE001
             log.exception("lyrics: сбой поиска")
             return {"ok": False, "error": "сбой поиска текста"}
         finally:
             with _inflight_lock:
                 _inflight.pop(key, None)
-        if rec is None:
-            res = {"ok": True, "found": False, "reason": "не найден"}
-            _cache_put(key, res, TTL_MISS)
-            log.info("lyrics: не найден: %s — %s (%ss)", artist, title, dur or "?")
-            return res
-        res = _shape(rec)
-        _cache_put(key, res, TTL_FOUND)
-        log.info("lyrics: %s — %s: %s", artist, title,
-                 f"{len(res['synced'])} строк с таймкодами" if res["synced"] else "только простой текст")
+        # повторный поиск не должен стирать уже найденный текст из-за сбоя
+        if not res.get("found") and old and old.get("found"):
+            return old
+        _cache_put(key, res, TTL_FOUND if res.get("found") else TTL_MISS if res["ok"] else TTL_ERR)
         return res
+
+
+def _search(artist: str, title: str, album: str, dur: int) -> dict:
+    """LRCLIB, а если там пусто или он недоступен — запасные источники."""
+    failed = False
+    rec, source = None, "LRCLIB"
+    try:
+        rec = _lookup(artist, title, album, dur)
+    except requests.RequestException as e:
+        log.warning("lyrics: LRCLIB недоступен: %s", e)
+        failed = True
+    if rec is None or not (rec.get("syncedLyrics") or rec.get("instrumental")):
+        t = clean_title(title) or title
+        other, other_source, other_failed = lyrics_sources.lookup(
+            primary_artist(artist) or artist, t, dur, synced_only=rec is not None)
+        failed = failed or other_failed
+        if other is not None:
+            rec, source = other, other_source
+    if rec is None:
+        log.info("lyrics: не найден: %s — %s", artist, title)
+        if failed:
+            return {"ok": False, "error": "Не найдено, часть источников недоступна"}
+        return {"ok": True, "found": False, "reason": "не найден"}
+    res = _shape(rec)
+    res["source"] = source
+    log.info("lyrics: %s — %s: найдено в %s", artist, title, source)
+    return res

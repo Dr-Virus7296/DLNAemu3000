@@ -566,7 +566,7 @@ class YandexProvider(ServiceProvider):
         idx = starting_index
         while returned < return_count and idx < len(tracks):
             tr = tracks[idx]
-            url = f"{self.t.base_url}/stream/yandex/{tr.id}"
+            url = f"{self.t.base_url}/stream/yandex/{tr.id}?dlna_wave=1"
             title = f"{tr.artist} — {tr.title}" if tr.artist else tr.title
             didl.append(
                 self.t._item(

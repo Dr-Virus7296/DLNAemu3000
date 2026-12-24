@@ -145,38 +145,25 @@ class YandexMusicClient:
     def _tracks_from_entries(self, entries: list) -> List[YaTrack]:
         """Элементы плейлиста → треки. Если у элемента нет вложенного track
         (короткая запись {id, albumId}) — догружаем пачкой через /tracks."""
-        slots: List[Optional[YaTrack]] = []
-        missing: List[str] = []
-        for t in entries or []:
-            if not isinstance(t, dict):
-                slots.append(None)
+        slots = []
+        missing = {}
+        for entry in entries or []:
+            if not isinstance(entry, dict):
                 continue
-            obj = t.get("track") if isinstance(t.get("track"), dict) else None
-            if obj is None and t.get("title"):
-                obj = t                       # уже полный объект трека
-            tr = self._track_from(obj) if obj else None
+            obj = entry.get("track")
+            if not isinstance(obj, dict):
+                obj = entry
+            raw = str(obj.get("id") or obj.get("realId") or entry.get("id") or entry.get("realId") or "")
+            tid, _, album = raw.partition(":")
+            if not re.fullmatch(r"(?:[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})", tid):
+                continue
+            tr = self._track_from(obj) if obj.get("title") else None
             if tr is None:
-                tid = t.get("id") or t.get("realId")
-                if tid:
-                    aid = t.get("albumId")
-                    missing.append(f"{tid}:{aid}" if aid else str(tid))
-                slots.append(None)
-                continue
-            slots.append(tr)
-        if missing:
-            fetched = self._tracks_by_ids(missing)
-            # порядок: заново проходим по entries и берём найденные
-            result: List[YaTrack] = []
-            for t, tr in zip(entries, slots):
-                if tr is not None:
-                    result.append(tr)
-                    continue
-                if isinstance(t, dict):
-                    tid = str(t.get("id") or t.get("realId") or "")
-                    if tid in fetched:
-                        result.append(fetched[tid])
-            return result
-        return [tr for tr in slots if tr is not None]
+                aid = album or obj.get("albumId") or entry.get("albumId")
+                missing.setdefault(tid, f"{tid}:{aid}" if aid else tid)
+            slots.append((tid, tr))
+        fetched = self._tracks_by_ids(list(missing.values())) if missing else {}
+        return [tr or fetched[tid] for tid, tr in slots if tr or tid in fetched]
 
     def get_cover_url(self, track_id: str, size: str = "300x300") -> Optional[str]:
         """URL обложки трека (https). Берём из кэша, иначе спрашиваем API."""
@@ -205,7 +192,8 @@ class YandexMusicClient:
             return False
         try:
             res = self._get("/account/status")
-            if res and res.get("account"):
+            if isinstance(res, dict) and isinstance(res.get("account"), dict) and (
+                    res["account"].get("uid") or res["account"].get("id")):
                 acc = res["account"]
                 name = acc.get("displayName") or acc.get("login") or "?"
                 self._uid = str(acc.get("uid") or acc.get("id") or "") or None
@@ -251,13 +239,19 @@ class YandexMusicClient:
         return ", ".join(names)
 
     def _track_from(self, t: dict) -> Optional[YaTrack]:
-        if not t or not t.get("id"):
+        if not isinstance(t, dict):
+            return None
+        tid = str(t.get("id") or t.get("realId") or "").split(":", 1)[0]
+        if not re.fullmatch(r"(?:[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})", tid):
             return None
         title = t.get("title") or ""
         if t.get("version"):
             title = f"{title} ({t['version']})"
         artists = self._artists_str(t.get("artists") or [])
-        duration_ms = t.get("durationMs") or 0
+        try:
+            duration_ms = max(0, int(t.get("durationMs") or 0))
+        except (ValueError, TypeError):
+            duration_ms = 0
         albums = t.get("albums") or []
         album = ""
         album_id = ""
@@ -268,9 +262,9 @@ class YandexMusicClient:
         if not cover and albums and isinstance(albums[0], dict):
             cover = albums[0].get("coverUri") or ""
         if cover:
-            self._remember_cover(str(t["id"]), cover)
+            self._remember_cover(tid, cover)
         return YaTrack(
-            id=str(t["id"]),
+            id=tid,
             title=title,
             artist=artists,
             duration=int(duration_ms / 1000) if duration_ms else 0,
@@ -326,6 +320,7 @@ class YandexMusicClient:
                 "name": name,
                 "nb_album": counts.get("directAlbums") or 0,
                 "nb_tracks": counts.get("tracks") or 0,
+                "cover": (a.get("cover") or {}).get("uri") or a.get("ogImage") or "",
             })
         return out
 
@@ -356,6 +351,7 @@ class YandexMusicClient:
                 "artist": artists,
                 "nb_tracks": al.get("trackCount") or 0,
                 "year": al.get("year") or "",
+                "cover": al.get("coverUri") or al.get("ogImage") or "",
             })
         return out
 
@@ -640,7 +636,7 @@ class YandexMusicClient:
             return None
         try:
             sep = "&" if "?" in info_url else "?"
-            r = self.session.get(info_url + sep + "format=json", timeout=20)
+            r = self.session.get(info_url + sep + "format=json", timeout=20, headers={"Authorization": None})
             r.raise_for_status()
             try:
                 data = r.json()
@@ -676,7 +672,7 @@ class YandexMusicClient:
             log.warning("Yandex get_stream_url %s: %s", tid, e)
             return None
 
-    def open_stream(self, track_id: str):
+    def open_stream(self, track_id: str, range_header: str = ""):
         """Возвращает (response, content-type, content-length) или None."""
         result = self.get_stream_url(track_id)
         if not result:
@@ -686,8 +682,13 @@ class YandexMusicClient:
         else:
             url, mime = result, "audio/mpeg"
         try:
-            r = self.session.get(url, stream=True, timeout=30)
-            if r.status_code >= 400:
+            headers = {"Authorization": None, "Accept": "*/*", "Accept-Encoding": "identity"}
+            if range_header:
+                headers["Range"] = range_header
+            r = self.session.get(url, stream=True, timeout=30, headers=headers)
+            if r.status_code == 416 and range_header:
+                return r, mime, None
+            if r.status_code not in (200, 206) or r.headers.get("Content-Type","").lower().startswith(("text/", "application/json")):
                 log.warning("Yandex stream HTTP %s for %s", r.status_code, track_id)
                 r.close()
                 return None
@@ -698,7 +699,7 @@ class YandexMusicClient:
             clen = r.headers.get("Content-Length")
             return r, ctype, clen
         except Exception as e:
-            log.warning("Yandex open_stream %s: %s", track_id, e)
+            log.warning("Yandex open_stream %s: %s", track_id, type(e).__name__)
             return None
 
     # ---------- Каталог (метатеги) ----------
@@ -954,7 +955,10 @@ class YandexMusicClient:
         if res:
             # иногда плейлист вложен в playlist
             pl = res.get("playlist") if isinstance(res, dict) and "playlist" in res else res
-            out = self._tracks_from_entries((pl or {}).get("tracks") or [])
+            if isinstance(pl, list):
+                pl = pl[0] if pl else None
+            if isinstance(pl, dict):
+                out = self._tracks_from_entries(pl.get("tracks") or [])
         if out:
             self._playlist_cache[cache_key] = (now, out)
         else:

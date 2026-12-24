@@ -1,0 +1,1 @@
+"""Adapted pywiim ee336919. Transport replaced, unrelated modules and certificates omitted. See LICENSE."""

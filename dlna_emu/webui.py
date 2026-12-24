@@ -190,7 +190,8 @@ def _save_yaml(cfg: dict, path: str) -> None:
 # ============================================================
 
 _THEME_BOOT = (
-    "(function(){try{var t=localStorage.getItem('dlna-theme');"
+    "(function(){try{if((document.documentElement.getAttribute('data-skin')||'default')!=='default')return;"
+    "var t=localStorage.getItem('dlna-theme');"
     "if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();"
 )
 
@@ -453,6 +454,9 @@ details>summary{cursor:pointer}
 .search-card{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:13px 16px;margin-bottom:10px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;transition:border-color .15s,background .15s}
 .search-card:hover{border-color:var(--line2);background:var(--card2)}
 .search-card .name{font-weight:600;color:var(--text)}
+.s-art{display:inline-flex;align-items:center;justify-content:center;position:relative;width:48px;height:48px;flex:none;margin-right:10px;vertical-align:middle;border-radius:8px;overflow:hidden;background:var(--card2);font-size:20px}
+.s-art.round{border-radius:50%}
+.s-art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .search-card .desc{color:var(--muted);font-size:13px}
 .search-card .actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%}
 .search-card .actions button,.search-card .actions .btn,.ex-acts button{white-space:nowrap}
@@ -716,15 +720,30 @@ _RX_JS = r"""
   var enc=encodeURIComponent;
   function form(o){var a=[];for(var k in o){if(o[k]!==undefined&&o[k]!==null)a.push(enc(k)+'='+enc(o[k]));}return a.join('&');}
 
+  window.dlnaSearchParams=function(f){
+    var params=new URLSearchParams(new FormData(f));
+    if(location.pathname==='/search'&&params.get('type')==='track'&&!params.get('list_artist_id')){
+      var rows=Array.from(document.querySelectorAll('form.rx-play'));
+      var start=rows.indexOf(f);
+      if(start>=0){
+        var hits=rows.slice(start).map(function(r){return new URLSearchParams(new FormData(r))})
+          .filter(function(r){return r.get('site')===params.get('site')&&r.get('type')==='track'&&r.get('track_id')})
+          .slice(0,300).map(function(r){return {id:r.get('track_id'),title:r.get('name')||r.get('title'),artist:r.get('artist'),album:r.get('album'),duration:r.get('duration')}});
+        if(hits.length)params.set('search_tracks',JSON.stringify(hits));
+      }
+    }
+    return params;
+  };
   /* ▶ из поиска — без перезагрузки страницы */
   document.addEventListener('submit',function(e){
     var f=e.target; if(!f||!f.classList||!f.classList.contains('rx-play'))return;
     e.preventDefault();
     var b=f.querySelector('button'); if(b)b.disabled=true;
     var title=(f.querySelector('[name=title]')||{}).value||'';
+    var params=window.dlnaSearchParams(f);
     toast('play','▶ Запускаю на ресивере…',title,'',0);
     fetch('/search/play',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},
-      body:new URLSearchParams(new FormData(f)).toString()})
+      body:params.toString()})
       .then(function(r){return r.json();})
       .then(function(d){ if(d&&d.ok)toast('play','▶ '+(d.title||title),d.note||'','',5000);
         else toast('play','Не удалось запустить',(d&&d.error)||'','err',9000); })
@@ -914,7 +933,11 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
         flash_html = ""
     try:                                          # токен площадки не работает — видно на любой странице
         from . import auth_watch
-        flash_html = auth_watch.banner_html() + flash_html
+        if active == "status":
+            auth_watch.poke()
+            flash_html = '<div id="auth-warnings" style="display:contents">' + auth_watch.banner_html(live=False) + '</div>' + flash_html
+        else:
+            flash_html = auth_watch.banner_html() + flash_html
     except Exception:   # noqa: BLE001
         log.debug("auth banner", exc_info=True)
 
@@ -935,6 +958,18 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
                 for b in _BRANDS:
                     if _brand_on(b):
                         exp.append(("player:" + b, "/player?rx=" + b, _rx_label(b)))
+            if _flag((_cfg().get("remote_control") or {}).get("wiim"), True):
+                from .wiim_page import targets
+                devices=targets()
+                if not devices:
+                    exp.append(("player:wiim", "/player?rx=wiim", "WiiM"))
+                for rid,dev in devices.items():
+                    label=dev["name"]
+                    if "wiim" not in label.lower():
+                        label="WiiM · "+label
+                    if len(devices)>1:
+                        label+=" · "+dev["ip"]
+                    exp.append(("player:"+rid,"/player?rx="+rid,label))
             items = exp
         vis = [it for it in items
                if not (it[0] == "player" and not eiscp_on)               # «Воспроизведение» — только при включённом управлении
@@ -948,7 +983,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
         for key, href, label in vis:
             # страница настроек ресивера (⚙ на его плеере) подсвечивает вкладку этого ресивера
             on = " active" if (active == key or key == "player:" + active) else ""
-            ico = _svg("player" if key.startswith("player") else key)
+            ico = _svg("player" if key.startswith("player") or key=="wiim" else key)
             nav_html.append(f'<a class="nav{on}" href="{href}">{ico}<span>{html.escape(label)}</span></a>')
     nav_s = "".join(nav_html)
 
@@ -965,6 +1000,12 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
 
     _skin = _skin_id()
     skin_pick_html = _skin_picker_html(_skin)
+    # тёмную / светлую тему умеет только стандартный скин
+    theme_btns = '' if _skin != 'default' else (
+        '''<div class="tgl">
+      <button type="button" class="ghost" id="th-dark" title="Тёмная тема"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z"/></svg>Тёмная</button>
+      <button type="button" class="ghost" id="th-light" title="Светлая тема"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Светлая</button>
+    </div>''')
 
     player_html = ""
     if eiscp_on and not active.startswith("player") and active != "listen":
@@ -1018,10 +1059,7 @@ def _page(title: str, body: str, flash: str = "", active: str = "", embed: bool 
   <nav>{nav_s}</nav>
   <div class="side-foot">
     <div class="srv"><i class="dot"></i><div><b>{html.escape(str(srv_name))}</b><span>{html.escape(srv_addr)}</span></div></div>
-    <div class="tgl">
-      <button type="button" class="ghost" id="th-dark" title="Тёмная тема"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z"/></svg>Тёмная</button>
-      <button type="button" class="ghost" id="th-light" title="Светлая тема"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Светлая</button>
-    </div>
+    {theme_btns}
     {skin_pick_html}
     {_LW["switch"]}
   </div>
@@ -1485,11 +1523,50 @@ def _pause_current(mgr) -> None:
         log.debug("pause_before_switch", exc_info=True)
 
 
+_AK_UNAVAILABLE = ("Akniga не предоставила доступный аудиопоток. "
+                   "Откройте книгу повторно через 30 секунд или проверьте её на сайте Akniga.")
+
+
+def _ak_invalid_stream(parent, url):
+    path = urlparse(url or "").path
+    return (path.rstrip("/") == "/stream/akniga" or
+            (str(parent).startswith("akniga:book:") and not path))
+
+
+def _nav_track(title, idx, url):
+    track = {"title": title, "index": idx}
+    from urllib.parse import urlsplit
+    path = urlsplit(url or "").path
+    if path.startswith(("/stream/file/", "/stream/local/")):
+        try:
+            from .shuffle import read_tags
+            files = _STATE["tree"].files
+            resolved = files.resolve_file(path.split("/", 3)[3])
+            if resolved:
+                artist, tag = read_tags(str(resolved))
+                track["aliases"] = [resolved.name, tag, f"{artist} - {tag}" if artist and tag else ""]
+        except Exception:
+            log.debug("Нет метаданных для навигации Pioneer")
+    return track
+
+
 def _play_on_receiver(mgr, parent: str, title: str, url: str, idx, trail_json: str = "",
                      allow_upnp: bool = True, via: str = "") -> dict:
     """Запустить трек на ресивере: UPnP-push (если можно), затем меню Music Server по пути папок каталога.
     Вызывающий держит _PLAY_LOCK."""
     res: dict = {"ok": False}
+    if _ak_invalid_stream(parent, url):
+        return {"ok": False, "error": _AK_UNAVAILABLE}
+    # Onkyo may accept SetAVTransportURI but only probe the URL with HEAD.
+    # Its Music Server path confirms playback and retains the playlist.
+    if allow_upnp and parent not in ("", "0") and idx is not None and _rx_brand() == "onkyo":
+        if url.startswith("http") and "/stream/" in url and hasattr(mgr, "play_server_path"):
+            res = _play_on_receiver(mgr, parent, title, url, idx, trail_json, False, via)
+            if res.get("ok"):
+                return res
+            log.warning("Music Server failed for %s, trying direct playback: %s", parent, res.get("error"))
+            from .server import checked_push
+            return checked_push(mgr, url, title)
     # 1) UPnP-push (часть моделей). Если ресивер недавно отказал — не тратим секунды зря.
     if allow_upnp and url.startswith("http") and time.time() >= getattr(mgr, "_upnp_skip_until", 0):
         _pause_current(mgr)
@@ -1539,7 +1616,7 @@ def _play_on_receiver(mgr, parent: str, title: str, url: str, idx, trail_json: s
             trail = _fill_trail_indexes(_STATE.get("tree"), trail)
             log.info("путь для ресивера: %s", " / ".join(f"{n.get('title')}[{n.get('index')}]" for n in trail) or "(корень)")
             try:
-                res = mgr.play_server_path(trail, {"title": title, "index": idx}, server_hint=hint)
+                res = mgr.play_server_path(trail, _nav_track(title, idx, url), server_hint=hint)
             except Exception as e:
                 log.exception("play_server_path")
                 res = {"ok": False, "error": str(e)}
@@ -1819,6 +1896,19 @@ def _play_track_in_album(mgr, tree, site: str, form: dict, tid: str, title: str)
     return out
 
 
+def _receiver_command(mgr, cmd, arg):
+    # A direct search session can exist only after search_queue.run().
+    # Normal controls must never import the queue or wait on its lock.
+    if cmd in ("next","prev","previous","stop","input","standby","power_off"):
+        queue = sys.modules.get(__package__ + ".search_queue")
+        hook = getattr(queue, "command", None)
+        if hook is not None:
+            result = hook(mgr, cmd)
+            if result is not None:
+                return result
+    return mgr.cmd(cmd, arg)
+
+
 def _search_play(form: dict) -> dict:
     """▶ из поиска: добавляем в «🔍 Мои поиски» (как «+ В DLNA») и запускаем на ресивере.
     Трек — UPnP-push, затем меню Music Server; артист/альбом/сингл — с первого трека папки (дальше ресивер
@@ -1829,7 +1919,7 @@ def _search_play(form: dict) -> dict:
     title = form.get("title") or ""
     if not _eiscp_enabled():
         return {"ok": False, "error": "удалённое управление ресивером выключено"}
-    if tree is None or site not in _SAVED_ROOT or stype not in ("artist", "album", "track"):
+    if tree is None or (site not in _SAVED_ROOT and not (site=="files" and form.get("search_tracks"))) or stype not in ("artist", "album", "track"):
         return {"ok": False, "error": "это нельзя запустить на ресивере"}
     mgr = _rx().manager
     if not mgr.is_online():
@@ -1840,6 +1930,18 @@ def _search_play(form: dict) -> dict:
     if not _PLAY_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "ресивер ещё выполняет предыдущую команду — подождите пару секунд"}
     try:
+        if stype=="track" and form.get("search_tracks") and not form.get("list_artist_id"):
+            from . import local_play
+            try:
+                from . import search_queue
+            except ImportError as exc:
+                log.error("search/play: %s", exc)
+                return {"ok":False,"error":"Не загружен dlna_emu/search_queue.py. Установите полный патч сервера и перезапустите службу."}
+            if not hasattr(tree,"search_queues"):
+                return {"ok":False,"error":"Обновите dlna_emu/content.py и перезапустите службу."}
+            q=local_play.resolve_web("/search/play",form)
+            if not q.get("ok"):return q
+            return search_queue.run(tree,mgr,site,q)
         if stype == "track" and site in ("deezer", "yandex", "kion", "zvuk") and not form.get("list_artist_id") \
                 and hasattr(tree, "find_page_artist"):
             _aid = tree.find_page_artist(site, ident)       # страница могла быть открыта старой версией
@@ -1974,6 +2076,9 @@ def _play_net_track(key: str) -> dict:
         idx, (_k, _cid, _pid, title, url) = row
         log.info("queue/play title=%r parent=%s idx=%s", title, parent_id, idx)
         res: dict = {"ok": False}
+        if parent_id=="searchqueue" and idx is not None:
+            from . import search_queue
+            return search_queue.resume(tree,mgr,idx)
         menu_first = bool(via) and idx is not None      # папка из веб-поиска: как при ▶ — через меню, чтобы дальше шёл список
         if (url.startswith("http") and not menu_first
                 and (idx is None or time.time() >= getattr(mgr, "_upnp_skip_until", 0))):
@@ -1999,7 +2104,7 @@ def _play_net_track(key: str) -> dict:
             trail = _fill_trail_indexes(tree, [{"title": n["title"], "index": n["index"]} for n in chain])
             hint = str((_cfg().get("server") or {}).get("name") or "DLNA")
             try:
-                res = mgr.play_server_path(trail, {"title": title, "index": idx}, server_hint=hint)
+                res = mgr.play_server_path(trail, _nav_track(title, idx, url), server_hint=hint)
             except Exception as e:   # noqa: BLE001
                 log.exception("play_server_path")
                 res = {"ok": False, "error": str(e)}
@@ -2777,6 +2882,11 @@ def _api_search_tracks(site: str, q: str) -> dict:
     except Exception as e:   # noqa: BLE001
         log.warning("api search tracks %s: %s", site, e)
         return {"ok": False, "error": f"ошибка поиска: {e}"}
+    if site == "zvuk" and not items:
+        pause = getattr(cl, "pause_message", "")
+        if pause:
+            return {"ok": False, "error": pause}
+    from . import search_art
     out = []
     for tr in items[:15]:
         tid = str(getattr(tr, "id", "") or "")
@@ -2789,6 +2899,7 @@ def _api_search_tracks(site: str, q: str) -> dict:
             "album_id": getattr(tr, "release_id", "") or getattr(tr, "album_id", "") or "",
             "duration": int(getattr(tr, "duration", 0) or 0),
             "page_url": getattr(tr, "page_url", "") or "",
+            "art": search_art.src("track", tr, getattr(tr, "title", "") or "", getattr(tr, "artist", "") or ""),
         })
     return {"ok": True, "site": site, "tracks": out}
 
@@ -2914,6 +3025,29 @@ def _radiohist_body() -> str:
 <script>window.RH_DATA={_json.dumps(data, ensure_ascii=False)};</script>
 <script>{_RADIOHIST_JS}</script>
 """
+
+
+def _api_crumbs(folder: str, track: str, host: str) -> dict:
+    """Путь для меню «Каталоги»: к открытой папке (id) или к папке играющего в браузере трека (/stream/…)."""
+    tree = _STATE.get("tree")
+    if tree is None:
+        return {"ok": False, "chain": []}
+    title = ""
+    m = re.search(r"/stream/([a-z]+)/([^/?#]+)", track or "")
+    if not folder and m:
+        folder, title = tree.playing_source(m.group(1), m.group(2), host)
+    if not folder or folder == "0":
+        return {"ok": True, "chain": []}
+    try:
+        chain = tree.chain_of(folder) or _trail_by_descent(tree, folder)
+        if not chain:          # глубину не восстановить — хотя бы площадка и сама папка
+            base = _trail_by_descent(tree, folder.split(":", 1)[0]) or []
+            chain = base + ([] if base and base[-1]["id"] == folder
+                            else [{"id": folder, "title": title or "Эта папка"}])
+    except Exception:   # noqa: BLE001
+        log.debug("crumbs %s", folder, exc_info=True)
+        chain = []
+    return {"ok": True, "chain": chain}
 
 
 def _search_pick_body(q: str) -> str:
@@ -3087,13 +3221,22 @@ _DEVLIVE_JS = r"""
     var st=x.streaming?' ▶':'';
     var lbl=L[x.service]||x.service||'?';
     var extra=(x.service==='radio'&&x.track)?' · '+esc(x.title):'';
-    return '<code>'+esc(x.ip||'?')+'</code> · '+esc(lbl)+st+extra+' · <span data-ts="'+x.ts+'">'+ago(nowS()-x.ts)+'</span>';
+    var rate=Number(x.bitrate_kbps)||0;
+    var quality=[x.audio_format,rate>0?(x.bitrate_estimated?'≈ ':'')+rate+' кбит/с':''].filter(Boolean).join(' · ');
+    var info=quality?' · <span class="dev-rate" style="color:var(--text);font-weight:600;white-space:nowrap" title="'+(x.bitrate_estimated?'Оценка среднего битрейта':'Параметры аудиопотока')+'">'+esc(quality)+'</span>':'';
+    return '<code>'+esc(x.ip||'?')+'</code> · '+esc(lbl)+st+extra+info+' · <span data-ts="'+x.ts+'">'+ago(nowS()-x.ts)+'</span>';
   }
   function art(x){
     if(x.cover){return '<img class="dev-art" src="'+esc(x.cover)+'" alt="" onerror="this.outerHTML=\'<div class=dev-art-ph>♪</div>\'">';}
     return '<div class="dev-art-ph">♪</div>';
   }
   function update(j){
+    function refresh(id,html){
+      var el=document.getElementById(id);
+      if(el && typeof html==='string' && el.innerHTML!==html)el.innerHTML=html;
+    }
+    refresh('auth-warnings',j.auth_banner);
+    refresh('dz-auth-badge',j.dz_badge);
     off=j.now-Date.now()/1000;
     var list=(j.clients||[]);
     var empty=document.getElementById('dev-empty');
@@ -3158,6 +3301,18 @@ def _acc_names(svc: str) -> str:
     return ""
 
 
+def _dz_badge():
+    from . import auth_watch
+    state = auth_watch.state("deezer")
+    if state == "ok":
+        return '<span class="badge ok">вход OK</span>'
+    if state == "fail":
+        return '<span class="badge err">вход не удался</span>'
+    if getattr(_STATE.get("deezer"), "enabled", False):
+        return '<span class="badge off">вход не подтверждён</span>'
+    return '<span class="badge off">нет ARL</span>'
+
+
 def _status_body() -> str:
     cfg = _cfg()
     server = cfg.get("server") or {}
@@ -3205,11 +3360,7 @@ def _status_body() -> str:
     )
     n_ak_saved = len(tree.ak_saved_books()) if (tree and hasattr(tree, "ak_saved_books")) else 0
     n_ak_fav = len(tree.ak_favorites()) if (tree and hasattr(tree, "ak_favorites")) else 0
-    dz_on = bool(deezer_cli and deezer_cli.enabled and getattr(deezer_cli, "_api_token", None))
-    dz_badge = _auth_fail("deezer") or ('<span class="badge ok">вход OK</span>' if dz_on else None) or (
-        '<span class="badge ok">ARL задан</span>' if (deezer.get("arl") or "").strip()
-        else '<span class="badge off">нет ARL</span>'
-    )
+    dz_badge = '<span id="dz-auth-badge">' + _dz_badge() + '</span>'
     dm_badge = (
         '<span class="badge ok">вкл</span>'
         if (dm_cli and dm_cli.enabled)
@@ -3245,6 +3396,10 @@ def _status_body() -> str:
             else '<span class="badge off">нет токена</span>'
         )
     )
+    if getattr(zv_cli, "pause_message", ""):
+        zv_badge = '<span class="badge off">' + html.escape(zv_cli.pause_message) + '</span>'
+    elif getattr(zv_cli, "profile_message", ""):
+        zv_badge = '<span class="badge off">' + html.escape(zv_cli.profile_message) + '</span>'
     pdj_badge = (
         '<span class="badge ok">вкл</span>'
         if (pdj_cli and pdj_cli.enabled)
@@ -3339,7 +3494,11 @@ def _tokens_widget(field: str, svc: str, tokens, label: str, hint: str = "") -> 
         nm = names[i] if i < len(names) else ""
         badge = f'<span class="tkname">{html.escape(nm)}</span>' if nm else ""
         try:
-            if pool is not None and pool.tokens == toks and getattr(pool.client(i), "_account_ok", None) is False:
+            if pool is not None and pool.tokens == toks and getattr(pool.client(i), "pause_message", ""):
+                badge = '<span class="tkname">' + html.escape(pool.client(i).pause_message) + '</span>'
+            elif pool is not None and pool.tokens == toks and getattr(pool.client(i), "profile_message", ""):
+                badge = '<span class="tkname">' + html.escape(pool.client(i).profile_message) + '</span>'
+            elif pool is not None and pool.tokens == toks and getattr(pool.client(i), "_account_ok", None) is False:
                 badge = '<span class="tkname" style="color:var(--text)">⚠ токен не принят</span>'
         except Exception:
             pass
@@ -3692,6 +3851,15 @@ def _settings_body(flash: str = "") -> str:
           и Pioneer 2016 года и новее; у более старых Pioneer другой протокол — см. блок ниже.</p>
         </div>
       </details>
+    </div>
+  </details>
+  <details class="settings-spoiler">
+    <summary>WiiM — сетевой плеер</summary>
+    <div class="settings-body">
+      {_chk("rc_wiim", "Включить", _flag((cfg.get("remote_control") or {}).get("wiim"), True))}
+      <label>IP WiiM · необязательно</label>
+      <input name="rc_wiim_ip" value="{html.escape(str((cfg.get('remote_control') or {}).get('wiim_ip') or ''),quote=True)}" placeholder="Автоматический поиск">
+      <p class="muted">Оставьте поле пустым для поиска по SSDP. Если плеер не найден, укажите локальный IPv4 без порта. <a href="/wiim/settings">Открыть пульт WiiM</a></p>
     </div>
   </details>
   <details class="settings-spoiler">
@@ -5320,6 +5488,7 @@ def _search_open_body(site: str, kind: str, ident: str, title: str, q: str,
                 rt = (al.get("record_type") or "").lower()
                 nb = al.get("nb_tracks") or 0
                 albums.append({"id": str(al.get("id") or ""), "title": al.get("title") or "—",
+                               "cover": search_art.direct_url(al, "album"),
                                "year": (al.get("release_date") or al.get("year") or "")[:4], "nb": nb,
                                "single": rt == "single" or (rt not in ("ep", "album", "compilation") and nb == 1)})
             if site == "deezer":
@@ -5413,7 +5582,7 @@ def _search_open_body(site: str, kind: str, ident: str, title: str, q: str,
             alb = album_link(tr)
             rows.append(
                 f'<div class="ex-row"><span class="ex-num">{i}</span>'
-                f'<div class="ex-main"><b>{e(tit)}</b>'
+                f'{search_art.tag("track", tr, tit, art)}<div class="ex-main"><b>{e(tit)}</b>'
                 f'<div class="ex-sub">{e(art)}{(" · " + alb) if alb else ""}</div></div>'
                 f'<span class="ex-dur">{_fmt_dur(getattr(tr, "duration", 0))}</span>'
                 f'<div class="ex-acts">{track_btn(tr, art, tit)}</div></div>'
@@ -5438,7 +5607,7 @@ def _search_open_body(site: str, kind: str, ident: str, title: str, q: str,
                 btns = ""
             rows.append(
                 '<div class="search-card"><div style="min-width:0">'
-                f'<div class="name">💿 {name_html}</div>'
+                f'<div class="name">{search_art.tag("album", al, al["title"], title, "💿")}{name_html}</div>'
                 f'<div class="desc">{e(meta)}</div></div><div class="actions">{btns}</div></div>'
             )
         return "".join(rows)
@@ -5604,6 +5773,9 @@ _SEARCH_SITE_JS = r"""
   });
 })();
 """
+
+
+from . import search_art
 
 
 def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int = 1) -> str:
@@ -5787,7 +5959,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 dur = f"{tr.duration // 60}:{tr.duration % 60:02d}" if tr.duration else ""
                 zy_tail.append(
                     '<div class="search-card"><div>'
-                    f'<div class="name">🎵 {html.escape(label)}</div>'
+                    f'<div class="name">{search_art.tag("track", tr, tr.title, tr.artist)}{html.escape(label)}</div>'
                     f'<div class="desc">трек{(" · " + dur) if dur else ""} · id {html.escape(tr.id)}</div>'
                     '</div><div class="actions">'
                     '<span class="muted" style="font-size:12px">DLNA → Zaycev.net</span>'
@@ -5829,7 +6001,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 blocks.append(f"""
 <div class="search-card">
   <div>
-    <div class="name">👤 {_open_link("promodj", "artist", u.slug, u.name, q)}</div>
+    <div class="name">{search_art.tag("artist", u, u.name, icon="👤")}{_open_link("promodj", "artist", u.slug, u.name, q)}</div>
     <div class="desc">{html.escape(sub)} · @{html.escape(u.slug)}</div>
   </div>
   <div class="actions">
@@ -5849,7 +6021,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 blocks.append(f"""
 <div class="search-card">
   <div>
-    <div class="name">🎵 {html.escape(tr.title)}</div>
+    <div class="name">{search_art.tag("track", tr, tr.title, tr.artist)}{html.escape(tr.title)}</div>
     <div class="desc">{html.escape(sub)}</div>
   </div>
   <div class="actions">
@@ -5912,7 +6084,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 sub = (f"{n} треков" if site == "zaycev" else f"{n} альбомов/треков") if n else "исполнитель"
                 blocks.append(
                     '<div class="search-card"><div>'
-                    f'<div class="name">👤 {_open_link(site, "artist", str(a.get("id") or ""), aname, q)}</div>'
+                    f'<div class="name">{search_art.tag("artist", a, aname, icon="👤")}{_open_link(site, "artist", str(a.get("id") or ""), aname, q)}</div>'
                     f'<div class="desc">{html.escape(str(sub))}</div>'
                     '</div><div class="actions">'
                     '<form method="POST" action="/search/save" style="display:inline">'
@@ -5939,7 +6111,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 label = f"{art} — {tit}" if art else tit
                 blocks.append(
                     '<div class="search-card"><div>'
-                    f'<div class="name">🎵 {html.escape(str(label))}</div>'
+                    f'<div class="name">{search_art.tag("track", tr, tit, art)}{html.escape(str(label))}</div>'
                     f'<div class="desc">трек · id {html.escape(str(getattr(tr, "id", "")))}</div>'
                     "</div></div>"
                 )
@@ -5957,7 +6129,7 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
                 sub = f"{nb} треков" + (f" · {artist}" if artist else "") + (f" · {year}" if year else "")
                 blocks.append(
                     '<div class="search-card"><div>'
-                    f'<div class="name">💿 {_open_link(site, "album", str(al.get("id") or ""), full, q)}</div>'
+                    f'<div class="name">{search_art.tag("album", al, title, artist, "💿")}{_open_link(site, "album", str(al.get("id") or ""), full, q)}</div>'
                     f'<div class="desc">{html.escape(sub)}</div>'
                     '</div><div class="actions">'
                     '<form method="POST" action="/search/save" style="display:inline">'
@@ -5974,7 +6146,8 @@ def _search_body(flash: str = "", q: str = "", site: str = "deezer", page: int =
             except Exception as e:
                 log.warning("webui album card: %s", e)
         if not blocks and q.strip():
-            blocks.append('<p class="muted">Ничего не найдено.</p>')
+            reason = getattr(_STATE.get("zvuk"), "pause_message", "") if site == "zvuk" else ""
+            blocks.append('<p class="muted">' + html.escape(reason or "Ничего не найдено.") + '</p>')
         if blocks:
             results_html = (
                 '<div style="margin-top:16px">'
@@ -7180,6 +7353,19 @@ def _apply_remote_control() -> None:
                     pass
 
 
+def _dedupe_title(d: dict) -> dict:
+    """«Группа — Трек» в title при заполненном artist → оставить только трек (иначе группа выводится дважды)."""
+    try:
+        a, t = (d.get("artist") or "").strip(), (d.get("title") or "").strip()
+        if a:
+            m = re.match(re.escape(a) + r"\s+[—–-]\s+(.+)$", t, re.I)
+            if m:
+                d = dict(d, title=m.group(1))
+    except Exception:   # noqa: BLE001
+        pass
+    return d
+
+
 def _apply_input_state(d: dict) -> dict:
     """Ресивер в режиме ожидания или выбран не сетевой вход (TV, CD, HDMI …): метаданных трека нет,
     а то, что ещё лежит в кэше (название/обложка прошлого трека), показывать нельзя — показываем вход."""
@@ -7453,6 +7639,14 @@ def _is_id_ancestor(cid: str, target: str) -> bool:
     cid, target = _uq(cid), _uq(target)
     if cid == target:
         return True
+    # DriveMusic uses plural IDs for the section and singular IDs for its children.
+    if cid.startswith("drivemusic:"):
+        from .content_ids import (DM_GENRES, DM_GENRE_PREFIX, DM_HITS, DM_HIT_PREFIX,
+                                  DM_BEST, DM_BEST_PREFIX, DM_PLAYLISTS, DM_PLGROUP_PREFIX)
+        group = {DM_GENRES: DM_GENRE_PREFIX, DM_HITS: DM_HIT_PREFIX,
+                 DM_BEST: DM_BEST_PREFIX, DM_PLAYLISTS: DM_PLGROUP_PREFIX}.get(cid)
+        if group and target.startswith(group):
+            return True
     # Radio: плейлисты лежат в «Избранное», «Недавние» — в «vTuner», хотя id у них без такого префикса
     if cid == "radio:__fav__":
         return target.startswith("radio:") and not any(
@@ -7820,6 +8014,8 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     """Каталог DLNA-emu в веб-панели + запуск трека на ресивере.
     embed=True — страница живёт во вкладке «Каталоги» страницы «Воспроизведение» (iframe): все ссылки
     и форма ▶ несут embed=1, чтобы переходы по папкам не выходили из этой вкладки."""
+    def browse_id(value):
+        return quote(value, safe=":")
     eq = "&amp;embed=1" if embed else ""
     if local:
         eq += "&amp;local=1"          # вкладка «Этот браузер»: ресивер не нужен, с ним не синхронизируемся
@@ -7905,7 +8101,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
             if i == len(trail) - 1:
                 bits.append(f'<span class="bc-cur">{html.escape(node["title"])}</span>')
             else:
-                bits.append(f'<a class="bc" href="/browse?id={html.escape(node["id"], quote=True)}{eq}">'
+                bits.append(f'<a class="bc" href="/browse?id={browse_id(node["id"])}{eq}">'
                             f'{html.escape(node["title"])}</a>')
         crumbs_html = '<span class="bc-sep">/</span>'.join(bits)
 
@@ -7924,7 +8120,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
         if cid.startswith("savecur:"):
             continue          # пункт «💾 Сохранить…» — только для ресивера; индекс i сохраняем
         if kind == "container":
-            card = (f'<a class="b-card b-folder" href="/browse?id={html.escape(cid, quote=True)}{eq}">'
+            card = (f'<a class="b-card b-folder" href="/browse?id={browse_id(cid)}{eq}">'
                     f'<span class="b-ico">📁</span><span class="b-title">{html.escape(title)}</span>'
                     f'<span class="b-arrow">›</span></a>')
             if cid.startswith("deezer:flowcfg:"):
@@ -8006,7 +8202,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
             hist = _BROWSE_TREE.get(object_id)
             if hist and not (known and len(trail) < 2) and hist[0] not in ("", "0"):
                 par_id, par_title = hist[0], (_BROWSE_TREE.get(hist[0]) or ("", "выше"))[1]
-        back_html = (f'<a class="b-card b-back" href="/browse?id={html.escape(par_id, quote=True)}{eq}">'
+        back_html = (f'<a class="b-card b-back" href="/browse?id={browse_id(par_id)}{eq}">'
                      f'<span class="b-ico">↩</span><span class="b-title">Назад</span>'
                      f'<span class="b-sub">{html.escape(par_title)}</span></a>')
     folders_html = f'<div class="b-grid">{"".join(folder_cards)}</div>' if folder_cards else ""
@@ -8014,6 +8210,14 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
     empty = ""
     if not folder_cards and not track_cards:
         empty = '<p class="muted" style="padding:20px 0">Пусто</p>'
+
+        if object_id.startswith("zvuk:") and getattr(_STATE.get("zvuk"), "pause_message", ""):
+            empty = '<p class="muted">' + html.escape(_STATE["zvuk"].pause_message) + '</p>'
+        if object_id.startswith("akniga:book:") and not start:
+            slug = quote(object_id.split(":", 2)[2], safe="")
+            empty = (f'<p class="muted">{_AK_UNAVAILABLE}</p>'
+                     f'<a class="btn ghost" rel="noopener noreferrer" target="_blank" '
+                     f'href="https://akniga.org/{slug}">Открыть на Akniga</a>')
 
     # ⬇ скачивание выбранных треков каталога (кнопка справа от заголовка «Треки»)
     dl_bar = ""
@@ -8030,7 +8234,7 @@ def _browse_body(object_id: str = "0", flash: str = "", start: int = 0, sync: bo
 
     pager = ""
     if total > _BROWSE_PAGE and not all_items:
-        oid_q = html.escape(object_id, quote=True)
+        oid_q = browse_id(object_id)
         prev_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={max(0, start - _BROWSE_PAGE)}{eq}">‹ Назад</a>'
                   if start > 0 else "")
         next_l = (f'<a class="btn ghost" href="/browse?id={oid_q}&amp;start={start + _BROWSE_PAGE}{eq}">Дальше ›</a>'
@@ -8103,14 +8307,23 @@ def _queue_path_for_host(host: str) -> dict:
             return {"ok": False}
         svc = cl.get("service") or ""
         fid = ""
+        src, list_title = "", ""
         if svc in ("usb", "local", "file", "files") and cl.get("path"):
             fid = "files:" + _q(os.path.dirname(str(cl["path"])), safe="")
         elif cl.get("track_id") and svc not in ("radio", "net", ""):
             q = tree.peek_queue(svc, cl["track_id"], host, limit=1, include_current=True)
             fid = str((q or {}).get("fid") or "")
-        if not fid:
+            src, list_title = tree.playing_source(svc, cl["track_id"], host)
+        if not fid and not src:
             return {"ok": False}
-        chain = _trail_by_descent(tree, fid)
+        chain = None
+        if src:                       # стриминг: путь к плейлисту / альбому, откуда запустили
+            chain = tree.chain_of(src) or _trail_by_descent(tree, src)
+        if not chain and fid:
+            chain = tree.chain_of(fid) or _trail_by_descent(tree, fid)
+        if not chain and src:         # глубину не восстановить — хотя бы площадка и сам список
+            base = _trail_by_descent(tree, src.split(":", 1)[0]) or []
+            chain = base + [{"id": src, "title": list_title or "Плейлист"}]
         if not chain:
             return {"ok": False}
         return {"ok": True, "folder": chain[-1]["id"],
@@ -9364,9 +9577,50 @@ class WebUIHandler(BaseHTTPRequestHandler):
             from . import appapi
             if appapi.handle(self, "GET", path, qs):
                 return
+        wrx=(qs.get("rx") or [""])[0]
+        if path=="/wiim" and not wrx.startswith("dlna-"):
+            path,wrx="/player","wiim"
+        if wrx=="wiim" or re.fullmatch(r"wiim-[0-9.]{7,15}",wrx):
+            from . import wiim_page,appapi
+            if path=="/player":
+                self._send_html(wiim_page.player(wrx,qs))
+                return
+            if path=="/api/nowplaying":
+                self._send_json(wiim_page.snapshot(wrx))
+                return
+            if path in ("/api/queue","/api/queue/path","/api/queue/browse"):
+                dev=wiim_page.targets().get(wrx)
+                self._send_json(appapi.hub_for("dlna-"+dev["ip"]).queue_data()
+                                if dev and path=="/api/queue" else {"ok":False,"chain":[]})
+                return
+            if path=="/browse":
+                qs["local"]=["1"]
+        if path == "/api/wiim/browse":
+            from . import appapi
+            try:
+                offset = int((qs.get("start") or ["0"])[0])
+            except ValueError:
+                offset = 0
+            self._send_json(appapi._browse((qs.get("id") or ["0"])[0], offset, True))
+            return
+        if path in ("/wiim", "/wiim/settings", "/api/wiim/live"):
+            from . import wiim_page
+            if path in ("/wiim","/wiim/settings"):
+                self._send_html(_page("WiiM · Настройки", wiim_page.body(), active="player:wiim"))
+            else:
+                self._send_json(wiim_page.live((qs.get("rx") or [""])[0]))
+            return
         if path == "/api/local/stream":             # «Этот браузер»: поток трека через порт панели
             from . import local_play
             local_play.stream_proxy(self, (qs.get("p") or [""])[0])
+            return
+        if path == "/api/local/info":
+            from . import local_play
+            p_ = (qs.get("p") or [""])[0]
+            info_ = local_play.stream_info(p_)
+            m_ = _STREAM_ID_RE.search(p_)
+            info_["formats"] = _dl_sites().get(m_.group(1), []) if m_ else []
+            self._send_json(info_)
             return
         if path == "/api/local/cover":
             from . import appapi
@@ -9415,7 +9669,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                             c["station"] = stn.name
                     except Exception:
                         pass
-            self._send_json({"now": time.time(), "clients": clients})
+            from . import auth_watch
+            self._send_json({"now": time.time(), "clients": clients,
+                             "auth_banner": auth_watch.banner_html(live=False), "dz_badge": _dz_badge()})
             return
         if path == "/api/usb_sync":
             u = _STATE.get("usb")
@@ -9434,6 +9690,22 @@ class WebUIHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/radio/vt":
             self._send_json(_radio_vt_data((qs.get("by") or ["Format"])[0], (qs.get("path") or [""])[0]))
+            return
+        if path == "/api/art":
+            from . import search_art
+            url = search_art.resolve((qs.get("kind") or [""])[0], (qs.get("name") or [""])[0],
+                                     (qs.get("artist") or [""])[0],
+                                     clients=(_STATE.get("yandex"), _STATE.get("zvuk")))
+            self.send_response(302 if url else 404)
+            if url:
+                self.send_header("Location", url)
+            self.send_header("Cache-Control", "max-age=86400" if url else "max-age=120")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/api/crumbs":
+            self._send_json(_api_crumbs((qs.get("id") or [""])[0], (qs.get("track") or [""])[0],
+                                        self.client_address[0]))
             return
         if path == "/api/search/tracks":
             self._send_json(_api_search_tracks((qs.get("site") or [""])[0], (qs.get("q") or [""])[0]))
@@ -9486,6 +9758,11 @@ class WebUIHandler(BaseHTTPRequestHandler):
             from .local_web import LISTEN_BODY
             self._send_html(_page("Этот браузер", LISTEN_BODY, active="listen"))
             return
+        if path == "/api/auth":
+            from . import auth_watch
+            auth_watch.poke()
+            self._send_json({"problems": auth_watch.problems()})
+            return
         if path == "/api/lyrics":
             q = lambda k: (qs.get(k) or [""])[0]
             try:
@@ -9493,7 +9770,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             except ValueError:
                 dur = 0.0
             from . import lyrics as _lyrics
-            self._send_json(_lyrics.get_lyrics(q("artist"), q("title"), q("album"), dur))
+            self._send_json(_lyrics.get_lyrics(q("artist"), q("title"), q("album"), dur, refresh=q("refresh") == "1"))
             return
         if path == "/api/queue":
             self._send_json(_queue_for_host((qs.get("host") or [""])[0]) if _eiscp_enabled()
@@ -9584,7 +9861,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
             # сначала вернуть русские названия, потом сверять с сервером обложку/год: сверка идёт по названию,
             # и транслит («Kino») с оригиналом («Кино») не совпадал — обложка сервера терялась
-            _np = _enrich_now_year(_enrich_now_cover(_untranslit(_apply_input_state(_onkyo.manager.now_playing()))))
+            _np = _enrich_now_year(_enrich_now_cover(_dedupe_title(_untranslit(_apply_input_state(_onkyo.manager.now_playing())))))
             _np_remember(_np)
             self._send_json(_np)
             return
@@ -9741,6 +10018,35 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 return
         form = {k: (v[0] if v else "") for k, v in parse_qs(raw, keep_blank_values=True).items()}
 
+        original=urlparse(self.path)
+        wrx=(parse_qs(original.query).get("rx") or [""])[0]
+        if (wrx=="wiim" or wrx.startswith("wiim-")) and original.path in (
+                "/rx/cmd","/api/queue/play","/api/queue/save","/browse/play","/search/play",
+                "/api/files/play","/api/radio/play","/api/vtuner/play"):
+            from . import wiim_page
+            result=wiim_page.playback(wrx,original.path,form)
+            if original.path=="/browse/play" and form.get("embed")=="1" and "application/json" not in self.headers.get("Accept",""):
+                msg=("▶ "+str(result.get("title") or "")) if result.get("ok") else result.get("error","Ошибка")
+                st=form.get("start","0")
+                self._send_html(_page("Каталоги",_browse_body(form.get("parent") or "0",start=int(st) if st.isdigit() else 0,
+                                  embed=True,local=True),flash=msg,embed=True))
+            else:
+                self._send_json(result)
+            return
+        if path == "/wiim/remote":
+            if self.headers.get("X-DLNA-Remote") != "1":
+                self._send_json({"ok":False},403)
+            else:
+                from . import wiim_remote
+                self._send_json(wiim_remote.handle(form))
+            return
+        if path == "/wiim/cmd":
+            from . import wiim_page
+            if self.headers.get("X-DLNA-Remote") != "1":
+                self._send_json({"ok":False},403)
+            else:
+                self._send_json(wiim_page.command(form))
+            return
         if path == "/api/local/resolve":           # «Этот браузер»: очередь для кнопки ▶ без ресивера
             from . import local_play
             self._send_json(local_play.resolve_web(form.pop("what", ""), form))
@@ -9750,7 +10056,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "удалённое управление выключено"})
                 return
             try:
-                self._send_json(_files_play(form.get("cid") or ""))
+                if form.get("search_tracks"):
+                    self._send_json(_search_play(dict(form,site="files",type="track",track_id=form.get("cid"))))
+                else:self._send_json(_files_play(form.get("cid") or ""))
             except Exception as e:   # noqa: BLE001
                 log.exception("files play")
                 self._send_json({"ok": False, "error": str(e)})
@@ -9868,7 +10176,7 @@ class WebUIHandler(BaseHTTPRequestHandler):
             _onkyo = _rx()   # onkyo или yamaha — по remote_control.brand
             cmd = (form.get("cmd") or "").strip()
             arg = (form.get("arg") or "").strip()
-            res = _onkyo.manager.cmd(cmd, arg)
+            res = _receiver_command(_onkyo.manager, cmd, arg)
             if form.get("ajax") or (self.headers.get("Accept") or "").find("application/json") >= 0:
                 self._send_json(res if isinstance(res, dict) else {"ok": bool(res)})
                 return
@@ -10781,6 +11089,9 @@ class WebUIHandler(BaseHTTPRequestHandler):
                 cfg["remote_control"]["eiscp_volume_step"] = _ok_mod.set_vol_step(form.get("rc_eiscp_volume_step") or "0.5")
             except Exception:   # noqa: BLE001
                 cfg["remote_control"]["eiscp_volume_step"] = 0.5
+            if "rc_wiim_ip" in form:
+                cfg["remote_control"]["wiim"] = _b("rc_wiim")
+                cfg["remote_control"]["wiim_ip"] = form["rc_wiim_ip"].strip()
             cfg["remote_control"]["yamaha"] = _b("rc_yamaha")
             cfg["remote_control"]["yamaha_sync"] = _b("rc_yamaha_sync")
             cfg["remote_control"]["yamaha_sync_wait"] = _b("rc_yamaha_sync_wait")
@@ -11003,6 +11314,11 @@ class WebUIHandler(BaseHTTPRequestHandler):
                             _pool.set_tokens((cfg.get(_sec) or {}).get(_key))
                         except Exception as e:
                             log.warning("%s accounts apply: %s", _svc, e)
+                try:                      # новый токен — сразу перепроверить и убрать плашку
+                    from . import auth_watch
+                    auth_watch.poke(0)
+                except Exception:         # noqa: BLE001
+                    log.debug("auth poke", exc_info=True)
                 _zk = _STATE.get("zvuk")
                 if _zk is not None and hasattr(_zk, "set_keepalive"):
                     _zk.set_keepalive(bool(cfg["zvuk"]["keepalive"]))
